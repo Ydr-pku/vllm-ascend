@@ -60,6 +60,7 @@ import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
+# delta for decoder_append_prefill: reuse base P/D helpers and runtime with this proxy's app and scheduler state.
 if __package__:
     from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as base_proxy
     from examples.disaggregated_prefill_v1.load_balance_proxy_server_example import ServerRole, WorkerRuntime
@@ -208,6 +209,7 @@ class SessionAffinity:
     invalidated: bool = False
 
 
+# delta for decoder_append_prefill: reuse base logging setup and configure this proxy's logger.
 def setup_logging(log_level: str) -> None:
     base_proxy.setup_logging(log_level)
     logger.setLevel(getattr(logging, log_level.upper()))
@@ -555,6 +557,7 @@ def connect_shared_scheduler(proxy_port: int):
     return manager.get_scheduler()  # type: ignore[attr-defined]
 
 
+# delta for decoder_append_prefill: pass Decoder DP size and deployment epoch to the shared parent scheduler.
 def bootstrap_parent_process(args: argparse.Namespace) -> None:
     """Initialize cross-worker shared state in the parent process before uvicorn spawns workers."""
     global shared_scheduler
@@ -578,6 +581,7 @@ def bootstrap_parent_process(args: argparse.Namespace) -> None:
     write_manager_config(args.port, host, port, authkey)
 
 
+# delta for decoder_append_prefill: pass Decoder DP size and deployment epoch to the single-worker scheduler.
 def _ensure_scheduler(args) -> SharedProxyScheduler:
     global shared_scheduler
     if shared_scheduler is not None:
@@ -592,6 +596,7 @@ def _ensure_scheduler(args) -> SharedProxyScheduler:
     return shared_scheduler
 
 
+# delta for decoder_append_prefill: close worker clients even when startup or lifespan execution fails.
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     global runtime
@@ -783,6 +788,7 @@ async def stream_service_response(
         await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
 
 
+# delta for decoder_append_prefill: release the current route's reservations; reassignment zeros released Decoder load.
 async def _finish_instance(runtime: WorkerRuntime, info: InstanceInfo, *, release_prefill_kv: bool) -> None:
     await runtime.schedule(
         "finish_request",
@@ -978,6 +984,7 @@ async def reassign_instances(
     )
 
 
+# delta for decoder_append_prefill: replay parsed events or response bytes and always close the underlying generator.
 async def _replay_first_chunk(first_chunk: dict[str, Any] | bytes, gen: Any):
     """Replay a pre-read first chunk, then stream the rest of ``gen``.
 
