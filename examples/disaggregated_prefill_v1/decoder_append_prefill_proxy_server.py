@@ -167,6 +167,7 @@ class InstanceInfo:
     prefiller_key: str | None = None
     prefiller_score: float = 0.0
     prefiller_cached_tokens: int | None = None
+    prefill_affinity_key: str | None = None
 
 
 @dataclass
@@ -176,6 +177,7 @@ class RoutePlan:
     session_id: str | None = None
     pinned_decoder_key: str | None = None
     pinned_decoder_dp_rank: int | None = None
+    prefill_affinity_key: str | None = None
 
 
 class SessionBusyError(RuntimeError):
@@ -476,6 +478,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--decoder-hosts", type=str, nargs="+", default=["localhost"])
     parser.add_argument("--decoder-ports", type=int, nargs="+", default=[8002])
     parser.add_argument(
+        "--enable-prefill-affinity",
+        action="store_true",
+        help="Route P/D requests to stable Prefiller endpoints to reuse prefix cache.",
+    )
+    parser.add_argument(
         "--decoder-data-parallel-size",
         type=int,
         default=1,
@@ -689,7 +696,13 @@ def routing_response_headers(info: InstanceInfo) -> dict[str, str]:
 async def plan_request_route(request: Request, req_data: dict) -> RoutePlan:
     """Reserve session affinity and choose PD or Decoder-local routing."""
     args = get_global_args()
-    body_session_id = req_data.pop("conversation_id", None)
+    session_id = request.headers.get(SESSION_ID_HEADER)
+    prefill_affinity_key = None
+    if args.enable_prefill_affinity:
+        # Match the base proxy's header precedence and forwarded user field.
+        if session_id:
+            req_data["user"] = session_id
+        prefill_affinity_key = base_proxy.conversation_affinity_key(req_data)
     # Client-supplied transfer metadata can refer to expired P allocations. Only
     # assign_pd may attach the metadata returned by the current P request.
     req_data.pop("kv_transfer_params", None)
@@ -698,13 +711,10 @@ async def plan_request_route(request: Request, req_data: dict) -> RoutePlan:
         req_data["vllm_xargs"] = dict(req_data["vllm_xargs"])
         req_data["vllm_xargs"].pop("require_decoder_cache_hit", None)
     if not args.enable_decoder_append_prefill:
-        return RoutePlan(RouteMode.PD, "feature_disabled")
+        return RoutePlan(RouteMode.PD, "feature_disabled", prefill_affinity_key=prefill_affinity_key)
 
-    session_id = request.headers.get(SESSION_ID_HEADER)
-    if not session_id and isinstance(body_session_id, str) and body_session_id:
-        session_id = body_session_id
     if not session_id:
-        return RoutePlan(RouteMode.PD, "no_session_id")
+        return RoutePlan(RouteMode.PD, "no_session_id", prefill_affinity_key=prefill_affinity_key)
 
     reservation = await get_runtime().schedule("reserve_session", session_id, args.session_affinity_ttl)
     if reservation["status"] == "busy":
@@ -715,6 +725,7 @@ async def plan_request_route(request: Request, req_data: dict) -> RoutePlan:
             RouteMode.PD,
             "cold_session",
             session_id=session_id,
+            prefill_affinity_key=prefill_affinity_key,
         )
 
     return RoutePlan(
@@ -723,6 +734,7 @@ async def plan_request_route(request: Request, req_data: dict) -> RoutePlan:
         session_id=session_id,
         pinned_decoder_key=reservation["decoder_key"],
         pinned_decoder_dp_rank=reservation["decoder_dp_rank"],
+        prefill_affinity_key=prefill_affinity_key,
     )
 
 
@@ -832,6 +844,7 @@ async def assign_pd(
     pinned_decoder_key: str | None,
     pinned_decoder_dp_rank: int | None,
     route_reason: str,
+    prefill_affinity_key: str | None,
 ) -> InstanceInfo:
     runtime = get_runtime()
     args = get_global_args()
@@ -839,7 +852,7 @@ async def assign_pd(
     decoder_score = calculate_decode_score(request_length)
     request_id = next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
-    prefiller = await runtime.schedule(pick_prefill, prefiller_score)
+    prefiller = await runtime.schedule(pick_prefill, prefiller_score, prefill_affinity_key)
     prefiller_key = prefiller["key"]
 
     decoder = None
@@ -887,6 +900,7 @@ async def assign_pd(
             decoder_dp_rank=decoder["dp_rank"],
             decoder_engine_epoch=decoder["engine_epoch"],
             prefiller_cached_tokens=prefiller_cached_tokens,
+            prefill_affinity_key=prefill_affinity_key,
         )
     except (Exception, asyncio.CancelledError):
         with anyio.CancelScope(shield=True):
@@ -918,6 +932,7 @@ async def assign_decoder_local(
         route_reason=route.reason,
         request_id=next_req_id(),
         session_id=route.session_id,
+        prefill_affinity_key=route.prefill_affinity_key,
         decoder_key=decoder["key"],
         decoder_score=decoder_score,
         decoder_host=decoder["host"],
@@ -951,6 +966,7 @@ async def assign_request(api: str, req_data: dict, request_length: int, route: R
         pinned_decoder_key=route.pinned_decoder_key,
         pinned_decoder_dp_rank=route.pinned_decoder_dp_rank,
         route_reason=route.reason,
+        prefill_affinity_key=route.prefill_affinity_key,
     )
 
 
@@ -981,6 +997,7 @@ async def reassign_instances(
         pinned_decoder_key=previous_instance.decoder_key,
         pinned_decoder_dp_rank=previous_instance.decoder_dp_rank,
         route_reason=route_reason,
+        prefill_affinity_key=previous_instance.prefill_affinity_key,
     )
 
 

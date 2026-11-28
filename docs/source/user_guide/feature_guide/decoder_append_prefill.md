@@ -55,7 +55,8 @@ python examples/disaggregated_prefill_v1/decoder_append_prefill_proxy_server.py 
     --port 9000 \
     --prefiller-ports 8100 \
     --decoder-ports 8200 \
-    --enable-decoder-append-prefill
+    --enable-decoder-append-prefill \
+    --enable-prefill-affinity
 ```
 
 | Option | Default | Meaning |
@@ -64,15 +65,20 @@ python examples/disaggregated_prefill_v1/decoder_append_prefill_proxy_server.py 
 | `--prefiller-ports` | `8001` | Prefill service ports. |
 | `--decoder-ports` | `8002` | Decode service ports. |
 | `--enable-decoder-append-prefill` | Disabled | Enables Decoder-local routing for follow-up turns. |
+| `--enable-prefill-affinity` | Disabled | Uses the base P/D proxy's rendezvous hashing to select stable Prefiller endpoints for initial P/D requests and fallbacks. |
 | `--session-affinity-ttl` | `3600` seconds | Idle lifetime of a session binding. Expired bindings route through P/D; completed sessions are periodically reclaimed as new requests arrive. In-flight sessions remain reserved. |
 
 For a Decoder with multiple DP ranks, set `--decoder-data-parallel-size` to its actual DP size.
 
+`--enable-prefill-affinity` is optional. Like the base P/D proxy, it copies a nonempty `X-Session-ID` into the forwarded `user` field and derives a key from the model and that identity. Without the header, it uses `user`, or the first user message and preceding system/developer messages. If no identity can be derived, it uses load balancing. The key is retained throughout each request, including cache-miss and recompute fallbacks. Decoder-local hits bypass the Prefiller entirely.
+
+Prefill affinity selects an endpoint, not a Prefiller DP rank, and does not guarantee a KV cache hit. With the same key and available Prefiller set, it selects the same endpoint; removing or draining that endpoint allows selection of another. Decoder owner/rank binding is independent.
+
 ## Send a multi-turn request
 
-Use the same `X-Session-ID` on every turn. Alternatively, provide a nonempty `conversation_id` string in the JSON body; the header takes precedence if both are present.
+The client assigns a stable session ID and sends it in the `X-Session-ID` HTTP header on every turn. This header is the only session identifier used for Decoder-local routing.
 
-The following examples show a follow-up turn after an initial request has completed with the same session ID, `conversation-001`. Enable the proxy and Decoder options above, replace the example proxy address and model name, and supply the original system prompt, full user input and actual assistant reply from the preceding turn.
+The following example shows a follow-up turn after an initial request has completed with the same session ID, `conversation-001`. Enable the proxy and Decoder options above, replace the example proxy address and model name, and supply the original system prompt, full user input and actual assistant reply from the preceding turn.
 
 **curl with the session ID in the HTTP header**
 
@@ -89,31 +95,6 @@ curl -sS http://127.0.0.1:9000/v1/chat/completions \
       {"role": "user", "content": "Suggest three improvements."}
     ]
   }'
-```
-
-**JSON body with the session ID in `conversation_id`**
-
-Alternatively, put the same session ID in the JSON body. Save the following as `request.json`; the `X-Session-ID` header can be omitted.
-
-```json
-{
-  "model": "your-model",
-  "conversation_id": "conversation-001",
-  "messages": [
-    {"role": "system", "content": "<original system prompt>"},
-    {"role": "user", "content": "Analyze this report: <full report>"},
-    {"role": "assistant", "content": "<actual reply from the preceding turn>"},
-    {"role": "user", "content": "Suggest three improvements."}
-  ]
-}
-```
-
-Send this JSON as the HTTP request body:
-
-```bash
-curl -sS http://127.0.0.1:9000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  --data-binary @request.json
 ```
 
 Requests without a session identifier use normal P/D. The proxy rejects a request if another request with the same session identifier is still in flight.

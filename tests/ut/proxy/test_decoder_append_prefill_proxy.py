@@ -55,7 +55,9 @@ async def test_entrypoints_keep_configuration_and_runtime_state_separate(monkeyp
     )
     append_scheduler = make_dp4_scheduler()
     base_args = argparse.Namespace(workers=1, enable_prefill_affinity=True)
-    append_args = argparse.Namespace(workers=1, enable_decoder_append_prefill=True, session_affinity_ttl=60.0)
+    append_args = argparse.Namespace(
+        workers=1, enable_decoder_append_prefill=True, enable_prefill_affinity=False, session_affinity_ttl=60.0
+    )
     for module, args, scheduler in (
         (base_proxy, base_args, base_scheduler),
         (proxy, append_args, append_scheduler),
@@ -187,20 +189,25 @@ def test_decoder_local_request_has_symmetric_load_accounting():
 
 
 @pytest.mark.asyncio
-async def test_enabled_routes_body_session_to_pinned_decoder(monkeypatch):
+async def test_only_session_header_routes_to_pinned_decoder(monkeypatch):
     scheduler = make_scheduler()
     decoder_key = bind_and_finish_first_turn(scheduler)
-    args = argparse.Namespace(enable_decoder_append_prefill=True, session_affinity_ttl=60.0)
+    args = argparse.Namespace(
+        enable_decoder_append_prefill=True, enable_prefill_affinity=False, session_affinity_ttl=60.0
+    )
     monkeypatch.setattr(proxy, "global_args", args)
     monkeypatch.setattr(proxy, "runtime", proxy.WorkerRuntime(scheduler))
 
     req_data = {"prompt": "complete prompt", "conversation_id": "session-1"}
     route = await proxy.plan_request_route(FakeRequest(), req_data)
+    assert route.mode is proxy.RouteMode.PD
+    assert route.reason == "no_session_id"
+    assert scheduler.healthcheck()["in_flight_sessions"] == 0
 
+    route = await proxy.plan_request_route(FakeRequest({"X-Session-ID": "session-1"}), req_data)
     assert route.mode is proxy.RouteMode.DECODER_LOCAL
     assert route.reason == "affinity_hit"
     assert route.pinned_decoder_key == decoder_key
-    assert "conversation_id" not in req_data
     scheduler.finish_session("session-1", False)
 
 
@@ -255,11 +262,13 @@ def test_rank_validation_has_no_load_side_effect():
 async def test_disabled_cleans_proxy_fields_and_stale_metadata(monkeypatch):
     scheduler = make_scheduler()
     bind_and_finish_first_turn(scheduler)
-    args = argparse.Namespace(enable_decoder_append_prefill=False, session_affinity_ttl=60.0)
+    args = argparse.Namespace(
+        enable_decoder_append_prefill=False, enable_prefill_affinity=False, session_affinity_ttl=60.0
+    )
     monkeypatch.setattr(proxy, "global_args", args)
     monkeypatch.setattr(proxy, "runtime", proxy.WorkerRuntime(scheduler))
     request = FakeRequest({proxy.SESSION_ID_HEADER: "session-1", "X-vLLM-Request-Mode": "decoder-local"})
-    body = {"conversation_id": "session", "kv_transfer_params": {"stale": True}, "prompt": "hello"}
+    body = {"kv_transfer_params": {"stale": True}, "prompt": "hello"}
     route = await proxy.plan_request_route(request, body)
     assert route.mode is proxy.RouteMode.PD
     assert route.pinned_decoder_key is None
@@ -268,7 +277,7 @@ async def test_disabled_cleans_proxy_fields_and_stale_metadata(monkeypatch):
     assert scheduler.healthcheck()["in_flight_sessions"] == 0
 
 
-def install_mock_backends(monkeypatch, scheduler, enabled=True):
+def install_mock_backends(monkeypatch, scheduler, enabled=True, prefill_affinity=False):
     seen = []
 
     def backend(request):
@@ -281,7 +290,7 @@ def install_mock_backends(monkeypatch, scheduler, enabled=True):
             "choices": [{"text": " done", "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1024, "completion_tokens": 2, "prompt_tokens_details": {"cached_tokens": 512}},
         }
-        if request.url.port == 8100:
+        if any(request.url.port == server.port for server in scheduler.prefillers.values()):
             result["kv_transfer_params"] = {"remote_engine_id": "fresh-engine", "remote_block_ids": [1, 2]}
             result["usage"]["prompt_tokens_details"]["cached_tokens"] = 128
         if body.get("stream"):
@@ -305,6 +314,7 @@ def install_mock_backends(monkeypatch, scheduler, enabled=True):
         "global_args",
         argparse.Namespace(
             enable_decoder_append_prefill=enabled,
+            enable_prefill_affinity=prefill_affinity,
             session_affinity_ttl=60.0,
             max_retries=1,
             retry_delay=0.0,
@@ -357,6 +367,99 @@ async def consume_proxy_response(request):
     return response, json.loads(b"".join(chunks))
 
 
+def make_affinity_scheduler():
+    return proxy.SharedProxyScheduler(
+        prefiller_instances=[("127.0.0.1", 8100), ("127.0.0.1", 8101)],
+        decoder_instances=[("127.0.0.1", 8200)],
+        decoder_data_parallel_size=4,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"model": "test", "messages": [{"role": "system", "content": "rules"}, {"role": "user", "content": "hello"}]},
+        {"model": "test", "prompt": "no conversation identity"},
+    ],
+)
+async def test_prefill_affinity_without_session_uses_base_identity(monkeypatch, payload):
+    runtime, _ = install_mock_backends(monkeypatch, make_affinity_scheduler(), prefill_affinity=True)
+    try:
+        route = await proxy.plan_request_route(FakeRequest(), payload)
+        assert route.mode is proxy.RouteMode.PD
+        assert route.session_id is None
+        assert route.prefill_affinity_key == base_proxy.conversation_affinity_key(payload)
+        assert "user" not in payload
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_prefill_affinity_survives_local_miss_and_prefiller_removal(monkeypatch):
+    scheduler = make_affinity_scheduler()
+    payload = {"model": "test", "prompt": "complete history", "user": "overridden-user"}
+    headers = {"X-Session-ID": "session-1"}
+    key = base_proxy.conversation_affinity_key({**payload, "user": "session-1"})
+    baseline = base_proxy.SharedProxyScheduler([("127.0.0.1", 8100), ("127.0.0.1", 8101)], [("127.0.0.1", 8200)])
+    expected = baseline.begin_request(1.0, key)
+    # Affinity must still choose the same P even when another P is less busy.
+    scheduler.reserve_prefill_kv(1000.0, key)
+    runtime, seen = install_mock_backends(monkeypatch, scheduler, prefill_affinity=True)
+    try:
+        cold, _ = await consume_proxy_response(FakeRequest(headers, payload))
+        assert [port for port, _, _ in seen] == [expected["port"], 8200]
+        assert all(body["user"] == "session-1" for _, _, body in seen)
+        assert cold.headers["X-Decoder-DP-Rank"] == "0"
+        seen.clear()
+        warm, _ = await consume_proxy_response(FakeRequest(headers, payload))
+        assert warm.headers["X-Proxy-Route"] == "decoder_local"
+        assert [port for port, _, _ in seen] == [8200]
+
+        decoder_key = next(iter(scheduler.decoders))
+        await runtime._clients[proxy.ServerRole.DECODE][decoder_key].aclose()
+
+        def decoder(request):
+            body = json.loads(request.content)
+            seen.append((request.url.port, dict(request.headers), body))
+            miss = body.get("vllm_xargs", {}).get("require_decoder_cache_hit") == 1
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {"text": "" if miss else "done", "stop_reason": "decoder_cache_miss" if miss else None}
+                    ],
+                    "usage": {"completion_tokens": 0 if miss else 1},
+                },
+            )
+
+        runtime._clients[proxy.ServerRole.DECODE][decoder_key] = httpx.AsyncClient(
+            base_url="http://127.0.0.1:8200/v1", transport=httpx.MockTransport(decoder)
+        )
+        seen.clear()
+        _, result = await consume_proxy_response(FakeRequest(headers, payload))
+        assert result["proxy_metrics"]["admission_fallback"] is True
+        assert [port for port, _, _ in seen] == [8200, expected["port"], 8200]
+        assert all(h["x-data-parallel-rank"] == "0" for port, h, _ in seen if port == 8200)
+        assert scheduler.prefillers[expected["key"]].active_kv_cache == pytest.approx(1000.0)
+
+        scheduler.release_prefill_kv(expected["key"], 1000.0)
+        scheduler.remove_instances(proxy.ServerRole.PREFILL, [(expected["host"], expected["port"])])
+        seen.clear()
+        _, result = await consume_proxy_response(FakeRequest(headers, payload))
+        remaining_port = next(iter(scheduler.prefillers.values())).port
+        assert [port for port, _, _ in seen] == [8200, remaining_port, 8200]
+        assert remaining_port != expected["port"]
+        assert result["proxy_metrics"]["admission_fallback"] is True
+        assert all(h["x-data-parallel-rank"] == "0" for port, h, _ in seen if port == 8200)
+        assert scheduler.request_num == 0
+        assert scheduler.healthcheck()["in_flight_sessions"] == 0
+        assert all(server.active_kv_cache == 0 for server in scheduler.prefillers.values())
+        assert all(server.active_tokens == 0 for server in scheduler.decoders.values())
+    finally:
+        await runtime.close()
+
+
 @pytest.mark.asyncio
 async def test_cold_and_warm_local_send_only_trusted_decoder_rank(monkeypatch):
     scheduler = make_dp4_scheduler()
@@ -364,7 +467,6 @@ async def test_cold_and_warm_local_send_only_trusted_decoder_rank(monkeypatch):
     session_headers = {"X-Session-ID": "experiment-session", "X-data-parallel-rank": "99"}
     payload = {
         "prompt": "prefix and append",
-        "conversation_id": "ignored-body-session",
         "kv_transfer_params": {"remote_engine_id": "expired-client-engine"},
     }
     try:
@@ -387,7 +489,6 @@ async def test_cold_and_warm_local_send_only_trusted_decoder_rank(monkeypatch):
         assert local_body["proxy_metrics"]["cached_tokens_source"] == "decoder"
         assert [port for port, _, _ in seen] == [8100, 8200, 8200]
         for port, headers, body in seen:
-            assert "conversation_id" not in body
             if port == 8100:
                 assert "x-data-parallel-rank" not in headers
                 assert body["kv_transfer_params"]["remote_engine_id"] is None
@@ -466,10 +567,13 @@ async def test_decoder_local_stream_preserves_empty_choice_usage_chunk(monkeypat
 
 @pytest.mark.asyncio
 async def test_pd_recovery_preserves_legacy_route_and_cache_source(monkeypatch):
-    scheduler = make_dp4_scheduler()
+    scheduler = make_affinity_scheduler()
+    payload = {"model": "test", "prompt": "complete prompt", "user": "original-user"}
+    affinity_key = base_proxy.conversation_affinity_key(payload)
     concurrent_prefill_load = 1024.0
-    prefiller_key = scheduler.reserve_prefill_kv(concurrent_prefill_load)["key"]
-    runtime, seen = install_mock_backends(monkeypatch, scheduler)
+    prefiller_key = scheduler.reserve_prefill_kv(concurrent_prefill_load, affinity_key)["key"]
+    prefiller_port = scheduler.prefillers[prefiller_key].port
+    runtime, seen = install_mock_backends(monkeypatch, scheduler, prefill_affinity=True)
     try:
         decoder_key = next(iter(scheduler.decoders))
         decoder_client = runtime._clients[proxy.ServerRole.DECODE][decoder_key]
@@ -496,7 +600,7 @@ async def test_pd_recovery_preserves_legacy_route_and_cache_source(monkeypatch):
             base_url="http://127.0.0.1:8200/v1",
             transport=httpx.MockTransport(backend),
         )
-        response, body = await consume_proxy_response(FakeRequest())
+        response, body = await consume_proxy_response(FakeRequest(payload=payload))
         assert response.headers["X-Proxy-Route"] == "pd"
         assert body["proxy_metrics"]["initial_route"] == "pd"
         assert body["proxy_metrics"]["final_route"] == "pd"
@@ -505,7 +609,8 @@ async def test_pd_recovery_preserves_legacy_route_and_cache_source(monkeypatch):
         assert body["proxy_metrics"]["cached_tokens_source"] == "prefiller"
         assert body["usage"]["prompt_tokens_details"]["cached_tokens"] == 128
         assert [request.headers["x-data-parallel-rank"] for request in decoder_calls] == ["0", "0"]
-        assert [port for port, _, _ in seen] == [8100, 8100]
+        assert [port for port, _, _ in seen] == [prefiller_port, prefiller_port]
+        assert all(body["user"] == "original-user" for _, _, body in seen)
         assert scheduler.healthcheck()["request_num"] == 0
         assert scheduler.prefillers[prefiller_key].active_kv_cache == pytest.approx(concurrent_prefill_load)
     finally:
@@ -1336,9 +1441,13 @@ async def test_startup_and_dispatch_only_send_inference_requests(monkeypatch, en
 
 def test_proxy_cli_has_only_boolean_append_switch(monkeypatch):
     monkeypatch.setattr(sys, "argv", ["proxy"])
-    assert proxy.parse_args().enable_decoder_append_prefill is False
-    monkeypatch.setattr(sys, "argv", ["proxy", "--enable-decoder-append-prefill"])
-    assert proxy.parse_args().enable_decoder_append_prefill is True
+    args = proxy.parse_args()
+    assert args.enable_decoder_append_prefill is False
+    assert args.enable_prefill_affinity is False
+    monkeypatch.setattr(sys, "argv", ["proxy", "--enable-decoder-append-prefill", "--enable-prefill-affinity"])
+    args = proxy.parse_args()
+    assert args.enable_decoder_append_prefill is True
+    assert args.enable_prefill_affinity is True
     monkeypatch.setattr(sys, "argv", ["proxy", "--decoder-append-routing-mode", "auto"])
     with pytest.raises(SystemExit):
         proxy.parse_args()
