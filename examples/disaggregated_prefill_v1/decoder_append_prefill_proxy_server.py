@@ -59,6 +59,7 @@ import httpx
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from starlette.requests import ClientDisconnect
 
 # delta for decoder_append_prefill: reuse base P/D helpers and runtime with this proxy's app and scheduler state.
 if __package__:
@@ -636,11 +637,15 @@ def create_app():
     return app
 
 
-# delta for decoder_append_prefill: await cancelled tasks and finalize undelivered responses.
+# delta for decoder_append_prefill: cache request body before disconnect monitoring and finalize undelivered responses.
 def with_cancellation(handler_func):
     @functools.wraps(handler_func)
     async def wrapper(*args, **kwargs):
-        request = kwargs["request"]
+        request = kwargs["request"] if "request" in kwargs else args[0]
+        try:
+            await request.body()
+        except ClientDisconnect:
+            return None
         handler_task = asyncio.create_task(handler_func(*args, **kwargs))
         cancellation_task = asyncio.create_task(listen_for_disconnect(request))
         tasks = (handler_task, cancellation_task)

@@ -1271,6 +1271,126 @@ async def test_disconnect_waits_for_assignment_cleanup(monkeypatch, stage):
         await runtime.close()
 
 
+@pytest.mark.asyncio
+async def test_chunked_request_body_not_consumed_by_disconnect_listener(monkeypatch):
+    scheduler = make_dp4_scheduler()
+    runtime, seen = install_mock_backends(monkeypatch, scheduler)
+    raw_payload = b'{"model":"test","prompt":"chunked-long-prompt","max_tokens":4,"stream":false}'
+    fragments = [raw_payload[:14], raw_payload[14:33], raw_payload[33:56], raw_payload[56:]]
+
+    async def chunked_stream():
+        for fragment in fragments:
+            await asyncio.sleep(0)
+            yield fragment
+
+    try:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=proxy.app), base_url="http://proxy") as client:
+            response = await asyncio.wait_for(
+                client.post(
+                    "/v1/completions",
+                    headers={"Content-Type": "application/json", "X-Session-ID": "chunked-session"},
+                    content=chunked_stream(),
+                ),
+                timeout=1.0,
+            )
+        assert response.status_code == 200
+        assert seen
+        assert all(body["prompt"] == "chunked-long-prompt" for _, _, body in seen)
+        assert scheduler.request_num == 0
+        assert scheduler.healthcheck()["in_flight_sessions"] == 0
+
+        # Ensure disconnect monitoring still works after multi-chunk body caching.
+        entered = asyncio.Event()
+        disconnect = asyncio.Event()
+        closed = []
+        asgi_messages = [
+            {"type": "http.request", "body": fragment, "more_body": idx < len(fragments) - 1}
+            for idx, fragment in enumerate(fragments)
+        ]
+        msg_idx = 0
+
+        async def receive():
+            nonlocal msg_idx
+            await asyncio.sleep(0)
+            if msg_idx < len(asgi_messages):
+                msg = asgi_messages[msg_idx]
+                msg_idx += 1
+                return msg
+            await disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def blocking_prefill(*args, **kwargs):
+            try:
+                entered.set()
+                await asyncio.Event().wait()
+            finally:
+                closed.append("prefill")
+
+        monkeypatch.setattr(proxy, "send_request_to_service", blocking_prefill)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/v1/completions",
+            "headers": [(b"content-type", b"application/json"), (b"x-session-id", b"chunked-cancel")],
+        }
+        request = proxy.Request(scope, receive)
+        task = asyncio.create_task(proxy.handle_completions(request=request))
+        try:
+            await asyncio.wait_for(entered.wait(), 1.0)
+            assert scheduler.request_num == 1
+            disconnect.set()
+            assert await asyncio.wait_for(task, 1.0) is None
+            assert closed == ["prefill"]
+            assert scheduler.request_num == 0
+            assert scheduler.healthcheck()["in_flight_sessions"] == 0
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
+async def test_disconnect_during_request_body_upload_aborts_before_handler(monkeypatch):
+    scheduler = make_dp4_scheduler()
+    runtime, seen = install_mock_backends(monkeypatch, scheduler)
+    handler_called = False
+    messages = iter(
+        [
+            {"type": "http.request", "body": b'{"model":"test","prompt":', "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+    )
+
+    async def receive():
+        await asyncio.sleep(0)
+        return next(messages)
+
+    @proxy.with_cancellation
+    async def spy_handler(request: proxy.Request):
+        nonlocal handler_called
+        handler_called = True
+        return await proxy.handle_completions_impl("/completions", request)
+
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/v1/completions",
+        "headers": [(b"content-type", b"application/json"), (b"x-session-id", b"aborted-upload")],
+    }
+    try:
+        result = await asyncio.wait_for(spy_handler(request=proxy.Request(scope, receive)), timeout=1.0)
+        assert result is None
+        assert not handler_called
+        assert not seen
+        assert scheduler.request_num == 0
+        assert scheduler.healthcheck()["in_flight_sessions"] == 0
+        assert "aborted-upload" not in scheduler.session_affinities
+    finally:
+        await runtime.close()
+
+
 class FrameTests(unittest.TestCase):
     def test_every_byte_boundary_and_coalescing(self):
         payload = 'data:{"content":"中文"}\r\n\r\ndata: {"usage":{"cached_tokens":1920}}\n\ndata: [DONE]\n\n'.encode()
