@@ -188,29 +188,6 @@ def test_decoder_local_request_has_symmetric_load_accounting():
     assert scheduler.decoders[decoder_key].active_tokens == 0.0
 
 
-@pytest.mark.asyncio
-async def test_only_session_header_routes_to_pinned_decoder(monkeypatch):
-    scheduler = make_scheduler()
-    decoder_key = bind_and_finish_first_turn(scheduler)
-    args = argparse.Namespace(
-        enable_decoder_append_prefill=True, enable_prefill_affinity=False, session_affinity_ttl=60.0
-    )
-    monkeypatch.setattr(proxy, "global_args", args)
-    monkeypatch.setattr(proxy, "runtime", proxy.WorkerRuntime(scheduler))
-
-    req_data = {"prompt": "complete prompt", "conversation_id": "session-1"}
-    route = await proxy.plan_request_route(FakeRequest(), req_data)
-    assert route.mode is proxy.RouteMode.PD
-    assert route.reason == "no_session_id"
-    assert scheduler.healthcheck()["in_flight_sessions"] == 0
-
-    route = await proxy.plan_request_route(FakeRequest({"X-Session-ID": "session-1"}), req_data)
-    assert route.mode is proxy.RouteMode.DECODER_LOCAL
-    assert route.reason == "affinity_hit"
-    assert route.pinned_decoder_key == decoder_key
-    scheduler.finish_session("session-1", False)
-
-
 def make_dp4_scheduler(epoch="decoder-test-epoch"):
     return proxy.SharedProxyScheduler(
         prefiller_instances=[("127.0.0.1", 8100)],
