@@ -872,7 +872,7 @@ async def test_admission_miss_runs_d_p_d_with_original_request(monkeypatch, stre
                 },
             )
         content = "" if miss else ("prefix " if echo else "") + "answer"
-        result = {
+        result: dict[str, Any] = {
             "choices": [
                 {
                     ("delta" if stream else "message") if chat else "text": {"content": content} if chat else content,
