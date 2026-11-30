@@ -108,7 +108,7 @@ class SSEFramer:
 
     def feed(self, chunk: bytes) -> list[dict[str, Any] | bytes]:
         self.buffer += chunk
-        frames = []
+        frames: list[dict[str, Any] | bytes] = []
         while b"\n" in self.buffer:
             line, self.buffer = self.buffer.split(b"\n", 1)
             self._event_size += len(line) + 1
