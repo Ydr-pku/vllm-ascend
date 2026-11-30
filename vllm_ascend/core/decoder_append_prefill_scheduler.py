@@ -78,7 +78,8 @@ class DecoderCacheAdmissionMixin(_SchedulerBase):
         return blocks, num_local, shared_boundary, False
 
     def _should_reject_decoder_cache_miss(self, request: Request, local_hits: int) -> bool:
-        return self._requires_decoder_cache_hit(request) and local_hits <= 0
+        # A local hit must save work after rebuilding the SWA replay window.
+        return self._requires_decoder_cache_hit(request) and local_hits <= getattr(self, "prefix_replay_tokens", 0)
 
     def _is_pending_decoder_cache_rejection(self, request: Request) -> bool:
         return self._pending_decoder_cache_rejections.get(request.request_id) is request

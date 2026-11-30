@@ -415,8 +415,10 @@ def empty_model_output():
     )
 
 
-def test_miss_is_not_allocated_and_zero_token_batch_finishes(runtime, scheduler):
-    req = enqueue(runtime, scheduler)
+@pytest.mark.parametrize("hits,replay_tokens", [(0, 0), (16, 16), (16, 32)])
+def test_miss_is_not_allocated_and_zero_token_batch_finishes(runtime, scheduler, hits, replay_tokens):
+    scheduler.prefix_replay_tokens = replay_tokens
+    req = enqueue(runtime, scheduler, hits=hits)
     output = scheduler.schedule()
     assert output.num_scheduled_tokens == {}
     assert output.total_num_scheduled_tokens == 0
@@ -1280,14 +1282,17 @@ def test_external_kv_skip_uses_the_main_request_api(runtime, ordinary_scheduler)
     assert scheduler.kv_cache_manager.allocate_slots.call_args.kwargs["num_external_computed_tokens"] == 0
 
 
-@pytest.mark.parametrize("marked", [False, True])
-def test_auxiliary_cache_hit_bound_reaches_local_lookup(runtime, ordinary_scheduler, marked):
+@pytest.mark.parametrize("marked,replay_tokens,expected_tokens", [(False, 0, 16), (True, 0, 16), (True, 8, 24)])
+def test_auxiliary_cache_hit_bound_reaches_local_lookup(
+    runtime, ordinary_scheduler, marked, replay_tokens, expected_tokens
+):
     scheduler = ordinary_scheduler
+    scheduler.prefix_replay_tokens = replay_tokens
     req = enqueue(runtime, scheduler, marked=marked, hits=16)
     scheduler.aux_output_connector = Mock(max_cache_hit=Mock(return_value=16))
     output = scheduler.schedule()
     scheduler.kv_cache_manager.get_computed_blocks.assert_called_once_with(req, 16)
-    assert output.num_scheduled_tokens == {req.request_id: 16}
+    assert output.num_scheduled_tokens == {req.request_id: expected_tokens}
 
 
 def test_async_kv_load_waits_for_its_fence(runtime, ordinary_scheduler):
