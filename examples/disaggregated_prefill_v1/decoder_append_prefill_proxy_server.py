@@ -163,7 +163,7 @@ class InstanceInfo:
     decoder_score: float
     decoder_host: str
     decoder_port: int
-    decoder_dp_rank: int = 0
+    decoder_dp_rank: int | None = None
     decoder_engine_epoch: str = ""
     prefiller_key: str | None = None
     prefiller_score: float = 0.0
@@ -253,9 +253,11 @@ class SharedProxyScheduler(base_proxy.SharedProxyScheduler):
                 ),
             }
 
-    def pick_decoder(self, load: float) -> dict[str, Any]:
+    def pick_decoder(self, load: float, assign_dp_rank: bool = True) -> dict[str, Any]:
         with self._lock:
             decoder = super().pick_decoder(load)
+            if not assign_dp_rank:
+                return {**decoder, "dp_rank": None, "engine_epoch": self.decoder_engine_epoch}
             return self._with_decoder_owner(decoder, None)
 
     def _with_decoder_owner(self, decoder: dict[str, Any], dp_rank: int | None) -> dict[str, Any]:
@@ -681,20 +683,25 @@ def with_cancellation(handler_func):
 
 
 # delta for decoder_append_prefill: pin backend DP rank and expose route/owner metadata in response headers.
-def decoder_headers(request_id: str, decoder_dp_rank: int) -> dict[str, str]:
+def decoder_headers(request_id: str, decoder_dp_rank: int | None) -> dict[str, str]:
     """Create trusted backend headers; no incoming client rank/header is forwarded."""
-    return {**auth_headers(request_id), DP_RANK_HEADER: str(decoder_dp_rank)}
+    headers = auth_headers(request_id)
+    if decoder_dp_rank is not None:
+        headers[DP_RANK_HEADER] = str(decoder_dp_rank)
+    return headers
 
 
 def routing_response_headers(info: InstanceInfo) -> dict[str, str]:
-    return {
+    headers = {
         "X-Request-Id": info.request_id,
         "X-Proxy-Route": info.route_mode.value,
         "X-Proxy-Route-Reason": info.route_reason,
         "X-Decoder-Owner": info.decoder_key,
-        "X-Decoder-DP-Rank": str(info.decoder_dp_rank),
         "X-Decoder-Engine-Epoch": info.decoder_engine_epoch,
     }
+    if info.decoder_dp_rank is not None:
+        headers["X-Decoder-DP-Rank"] = str(info.decoder_dp_rank)
+    return headers
 
 
 # delta for decoder_append_prefill: sanitize metadata, reserve the session, and select P/D or owner Decoder.
@@ -749,7 +756,7 @@ async def stream_service_response(
     endpoint: str,
     req_data: dict,
     request_id: str,
-    decoder_dp_rank: int,
+    decoder_dp_rank: int | None,
     max_retries: int = 3,
     base_delay: float = 0.2,
 ):
@@ -825,6 +832,9 @@ async def _reserve_pd_decoder(
     pinned_decoder_dp_rank: int | None,
     session_id: str | None,
 ) -> tuple[dict[str, Any], str]:
+    if not get_global_args().enable_decoder_append_prefill:
+        # Match ordinary P/D selection, including retries; the backend chooses its DP rank.
+        return await runtime.schedule("pick_decoder", decoder_score, False), "load_balanced_decoder"
     if pinned_decoder_key is None:
         return await runtime.schedule("pick_decoder", decoder_score), "load_balanced_decoder"
     try:
