@@ -80,6 +80,11 @@ def execute_classes(path, names, namespace):
 
 @pytest.fixture
 def runtime(monkeypatch):
+    # The release CPU lane lacks the verified main scheduler's output API.
+    output_tree = ast.parse((VLLM / "v1/core/sched/output.py").read_text())
+    if not any(isinstance(node, ast.ClassDef) and node.name == "IterationDetails" for node in output_tree.body):
+        pytest.skip("Scheduler runtime tests require the verified vLLM main API (IterationDetails).")
+
     namespace: dict[str, Any] = dict(
         __name__="admission_test_runtime",
         DyntraLBConfig=lambda **kwargs: SimpleNamespace(enable_diagnostics=False),
