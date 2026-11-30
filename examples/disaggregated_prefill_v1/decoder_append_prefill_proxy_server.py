@@ -725,6 +725,12 @@ async def plan_request_route(request: Request, req_data: dict) -> RoutePlan:
     if not args.enable_decoder_append_prefill:
         return RoutePlan(RouteMode.PD, "feature_disabled", prefill_affinity_key=prefill_affinity_key)
 
+    # Admission fallback handles one prompt, not partial misses within a batch.
+    # A flat token-ID list is still a single prompt.
+    prompt = req_data.get("prompt")
+    if isinstance(prompt, list) and len(prompt) > 1 and isinstance(prompt[0], (str, list)):
+        return RoutePlan(RouteMode.PD, "batched_prompt", prefill_affinity_key=prefill_affinity_key)
+
     if not session_id:
         return RoutePlan(RouteMode.PD, "no_session_id", prefill_affinity_key=prefill_affinity_key)
 

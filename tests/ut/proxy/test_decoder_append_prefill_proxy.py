@@ -483,6 +483,36 @@ async def test_cold_and_warm_local_send_only_trusted_decoder_rank(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "prompt,expected_route,expected_ports",
+    [
+        (["first prompt", "second prompt"], "pd", [8100, 8200]),
+        ([[7, 9], [11, 13]], "pd", [8100, 8200]),
+        ("single prompt", "decoder_local", [8200]),
+        ([7, 9, 11, 13], "decoder_local", [8200]),
+    ],
+)
+async def test_warm_session_batches_bypass_local_admission(monkeypatch, prompt, expected_route, expected_ports):
+    scheduler = make_dp4_scheduler()
+    bind_and_finish_first_turn(scheduler)
+    runtime, seen = install_mock_backends(monkeypatch, scheduler)
+    try:
+        response, result = await consume_proxy_response(
+            FakeRequest({"X-Session-ID": "session-1"}, {"prompt": prompt, "max_tokens": 4})
+        )
+        assert response.status_code == 200
+        assert response.headers["X-Proxy-Route"] == expected_route
+        assert result["proxy_metrics"]["initial_route"] == expected_route
+        assert [port for port, _, _ in seen] == expected_ports
+        assert all(body["prompt"] == prompt for _, _, body in seen)
+        assert bool(seen[-1][2].get("vllm_xargs", {}).get("require_decoder_cache_hit")) == (
+            expected_route == "decoder_local"
+        )
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_all_cold_and_no_session_decode_legs_receive_round_robin_rank(monkeypatch):
     scheduler = make_dp4_scheduler()
     runtime, seen = install_mock_backends(monkeypatch, scheduler)
