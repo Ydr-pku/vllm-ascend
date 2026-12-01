@@ -191,24 +191,24 @@ Configure this field under `scheduler_config` in `--additional-config` (see [Add
 
 ### Proxy Server Parameters
 
-Because the base P/D proxy (`load_balance_proxy_server_example.py`) does not yet have a consolidated CLI parameter reference in the documentation, all options accepted by `examples/disaggregated_prefill_v1/decoder_append_prefill_proxy_server.py` are listed below and tagged as **`[Feature-specific]`** or **`[Inherited]`**:
+The following parameters are available in `decoder_append_prefill_proxy_server.py`. Boolean options are enabled when present and disabled when omitted.
 
 | Parameter | Type | Default Value | Required | Value Range | Description |
 | --- | --- | --- | --- | --- | --- |
-| `--enable-decoder-append-prefill` | bool flag | `false` | No | Enabled when present; disabled when omitted | **`[Feature-specific]`** Enables Decoder-local routing for warm follow-up turns. Requires `scheduler_config.decoder_append_prefill_enable=true` on every Decoder. |
-| `--decoder-data-parallel-size` | int | `1` | No | Integers ≥ `1` | **`[Feature-specific]`** Internal attention DP size of each Decoder endpoint; must match every Decoder's `--data-parallel-size`. |
-| `--session-affinity-ttl` | float | `3600` | No | Values > `0` | **`[Feature-specific]`** Idle lifetime of a session binding, in seconds; size to cover typical inter-turn pauses without exceeding expected KV retention. Expired bindings use P/D; idle sessions are reclaimed periodically while in-flight sessions stay reserved. |
-| `--decoder-engine-epoch` | str | `None` | No | Non-empty string, or omitted | **`[Feature-specific]`** Deployment label for logs and responses (random UUID when omitted). Does not validate backend KV residency; restart the proxy after Decoder restarts. |
-| `--enable-prefill-affinity` | bool flag | `false` | No | Enabled when present; disabled when omitted | **`[Inherited]`** Uses rendezvous hashing to select stable Prefiller endpoints for initial P/D turns and fallbacks. |
-| `--host` | str | `"localhost"` | No | Hostname or IP address | **`[Inherited]`** Proxy bind address. |
-| `--port` | int | `8000` | No | `0`–`65535` | **`[Inherited]`** Proxy listening port (`0` selects an OS-assigned port). |
-| `--prefiller-hosts` | list[str] | `["localhost"]` | No | One or more hosts | **`[Inherited]`** Space-separated Prefill hosts; count must match `--prefiller-ports`. |
-| `--prefiller-ports` | list[int] | `[8001]` | No | Ports in `1`–`65535` | **`[Inherited]`** Space-separated Prefill ports; count must match `--prefiller-hosts`. |
-| `--decoder-hosts` | list[str] | `["localhost"]` | No | One or more hosts | **`[Inherited]`** Space-separated Decode hosts; count must match `--decoder-ports`. |
-| `--decoder-ports` | list[int] | `[8002]` | No | Ports in `1`–`65535` | **`[Inherited]`** Space-separated Decode ports; count must match `--decoder-hosts`. |
-| `--workers` | int | `1` | No | Integers ≥ `1` (`1` validated) | **`[Inherited]`** `uvicorn` worker count; keep at `1` for validated operation. |
-| `--max-retries` | int | `3` | No | Integers ≥ `1` | **`[Inherited]`** Maximum backend HTTP attempts before failing. |
-| `--retry-delay` | float | `0.001` | No | Values ≥ `0` | **`[Inherited]`** Base exponential-backoff delay between retries, in seconds. |
-| `--max-waiting-retries` | int | `3` | No | Integers ≥ `1` | **`[Inherited]`** Maximum health checks before dropping a dynamically added waiting instance. |
-| `--waiting-retry-interval` | float | `10` | No | Values > `0` | **`[Inherited]`** Health-check interval for waiting instances, in seconds. |
-| `--log-level` | str | `"INFO"` | No | `"DEBUG"`, `"INFO"`, `"WARNING"`, `"ERROR"`, `"CRITICAL"` | **`[Inherited]`** Proxy server log level. |
+| `--enable-decoder-append-prefill` | bool | `false` | No | `true`, `false` | Enables Decoder-local routing for warm follow-up turns. Requires `scheduler_config.decoder_append_prefill_enable=true` on every Decoder. |
+| `--decoder-data-parallel-size` | int | `1` | No | ≥ `1` | Internal attention DP size of each Decoder endpoint; must match every Decoder's `--data-parallel-size`. |
+| `--session-affinity-ttl` | float | `3600` | No | > `0` | Idle lifetime of a session binding, in seconds; size to cover typical inter-turn pauses without exceeding expected KV retention. Expired bindings use P/D; idle sessions are reclaimed periodically while in-flight sessions stay reserved. |
+| `--decoder-engine-epoch` | str | `None` | No | Non-empty | Deployment label for logs and responses (random UUID when omitted). Does not validate backend KV residency; restart the proxy after Decoder restarts. |
+| `--enable-prefill-affinity` | bool | `false` | No | `true`, `false` | Uses rendezvous hashing to select stable Prefiller endpoints for initial P/D turns and fallbacks. |
+| `--host` | str | `"localhost"` | No | Hostname or IP address | Proxy bind address. |
+| `--port` | int | `8000` | No | `0`–`65535` | Proxy listening port (`0` selects an OS-assigned port). |
+| `--prefiller-hosts` | list[str] | `["localhost"]` | No | One or more hosts | Space-separated Prefill hosts; count must match `--prefiller-ports`. |
+| `--prefiller-ports` | list[int] | `[8001]` | No | `1`–`65535` | Space-separated Prefill ports; count must match `--prefiller-hosts`. |
+| `--decoder-hosts` | list[str] | `["localhost"]` | No | One or more hosts | Space-separated Decode hosts; count must match `--decoder-ports`. |
+| `--decoder-ports` | list[int] | `[8002]` | No | `1`–`65535` | Space-separated Decode ports; count must match `--decoder-hosts`. |
+| `--workers` | int | `1` | No | ≥ `1` | `uvicorn` worker count; keep at `1` for validated operation. |
+| `--max-retries` | int | `3` | No | ≥ `1` | Maximum backend HTTP attempts before failing. |
+| `--retry-delay` | float | `0.001` | No | ≥ `0` | Base exponential-backoff delay between retries, in seconds. |
+| `--max-waiting-retries` | int | `3` | No | ≥ `1` | Maximum health checks before dropping a dynamically added waiting instance. |
+| `--waiting-retry-interval` | float | `10` | No | > `0` | Health-check interval for waiting instances, in seconds. |
+| `--log-level` | str | `"INFO"` | No | `"DEBUG"`, `"INFO"`, `"WARNING"`, `"ERROR"`, `"CRITICAL"` | Proxy server log level. |
