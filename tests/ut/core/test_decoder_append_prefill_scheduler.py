@@ -1,30 +1,44 @@
 # SPDX-License-Identifier: Apache-2.0
-"""CPU control-flow tests executing scheduler source with fake cache/worker I/O.
+"""CPU control-flow tests executing scheduler modules with fake cache/worker I/O.
 
-The pinned vLLM checkout (or VLLM_SOURCE_ROOT) supplies the real base scheduler,
-async methods, queues, and request status. Only imports and hardware/model
-construction are excluded. These tests do not establish NPU or API support.
+Imports the real scheduler, platform, and offload modules so coverage tools
+instrument the executed paths while mocking hardware and model construction.
+These tests do not establish NPU or API support.
 """
 
 import ast
-import enum
 import hashlib
-import importlib.util
+import importlib
 import json
-import os
-import sys
 import time
-import weakref
-from abc import ABC, abstractmethod
 from collections import defaultdict, deque
 from contextlib import nullcontext
-from dataclasses import dataclass, field
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import Mock
 
 import pytest
+import torch
+import vllm.v1.core.sched.output as sched_output_mod
+import vllm.v1.core.sched.scheduler as sched_base_mod
+from vllm.config.scheduler import SchedulerConfig
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.sched.async_scheduler import AsyncScheduler
+from vllm.v1.core.sched.interface import PauseState
+from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.request import Request as NativeRequest
+from vllm.v1.request import RequestStatus
+
+from vllm_ascend import platform
+from vllm_ascend.core import recompute_scheduler as recompute_sched_mod
+from vllm_ascend.core import scheduler_output as ascend_sched_output_mod
+from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.manager import (
+    PreemptOffloadScheduler,
+)
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "vllm_ascend/core/decoder_append_prefill_scheduler.py"
@@ -32,12 +46,6 @@ COPY_BASELINE_VLLM_REVISION = "c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15"
 # Generated independently from Scheduler.schedule in the declared copy baseline.
 # Decoder Append-Prefill targets the verified vLLM main revision above.
 COPY_BASELINE_SCHEDULE_SHA256 = "4b33217bfdf8ae52504df41940dff136531e2b6002494fc4df16037215294d96"
-VLLM = Path(os.environ.get("VLLM_SOURCE_ROOT", ROOT.parent / "vllm")) / "vllm"
-if not VLLM.is_dir():
-    spec = importlib.util.find_spec("vllm")
-    if spec is None or spec.origin is None:
-        raise RuntimeError("Install the target vLLM or set VLLM_SOURCE_ROOT to its checkout.")
-    VLLM = Path(spec.origin).parent
 
 
 class Output(SimpleNamespace):
@@ -67,116 +75,67 @@ class TestRequest(SimpleNamespace):
         return ["queued"]
 
 
-def execute_classes(path, names, namespace):
-    tree = ast.parse(path.read_text())
-    nodes = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name in names]
-    assert len(nodes) == len(names)
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
-
-
 @pytest.fixture
 def runtime(monkeypatch):
     # The release CPU lane lacks the verified main scheduler's output API.
-    output_tree = ast.parse((VLLM / "v1/core/sched/output.py").read_text())
-    if not any(isinstance(node, ast.ClassDef) and node.name == "IterationDetails" for node in output_tree.body):
+    if not hasattr(sched_output_mod, "IterationDetails"):
         pytest.skip("Scheduler runtime tests require the verified vLLM main API (IterationDetails).")
 
-    namespace: dict[str, Any] = dict(
-        __name__="admission_test_runtime",
-        DyntraLBConfig=lambda **kwargs: SimpleNamespace(enable_diagnostics=False),
-        ABC=ABC,
-        abstractmethod=abstractmethod,
-        deque=deque,
-        enum=enum,
-        Enum=enum.Enum,
-        time=time,
-        defaultdict=defaultdict,
-        dataclass=dataclass,
-        field=field,
-        SchedulerInterface=object,
-        _SchedulerBase=object,
-        SupportsHMA=type("SupportsHMA", (), {}),
-        MULTIMODAL_REGISTRY=None,
-        current_platform=SimpleNamespace(is_xpu=lambda: False),
-        Request=TestRequest,
-        EngineCoreOutputs=Output,
-        EngineCoreOutput=Output,
-        KVConnectorBlockState=SimpleNamespace,
-        vllm_version_is=lambda version: False,
-        KV_FETCH_WAITING_TO_START="waiting_to_start",
-        KV_FETCH_IN_PROGRESS="in_progress",
-        KV_FETCH_COMPLETED_WAITING="completed_waiting",
-        KV_FETCH_STAGES=("waiting_to_start", "in_progress", "completed_waiting"),
-        KVCacheManager=lambda **kwargs: Mock(coordinator=SimpleNamespace(single_type_managers=[])),
-        EventPublisherFactory=SimpleNamespace(create=lambda *args: Mock()),
-        EncoderCacheManager=SimpleNamespace(create_manager=lambda **kwargs: Mock()),
-        MambaSpec=type("MambaSpec", (), {}),
-        logger=Mock(),
-        check_stop=lambda request, max_model_len: False,
-        record_function_or_nullcontext=lambda *args: nullcontext(),
-        remove_all=lambda seq, removed: [req for req in seq if req not in removed],
-        NewRequestData=SimpleNamespace(from_request=lambda request, *args, **kwargs: request),
+    append_sched_mod = importlib.import_module("vllm_ascend.core.decoder_append_prefill_scheduler")
+    fake_new_request_data = SimpleNamespace(from_request=lambda request, *args, **kwargs: request)
+    noop_context = lambda *args: nullcontext()
+
+    monkeypatch.setattr(
+        sched_base_mod,
+        "KVCacheManager",
+        lambda **kwargs: Mock(coordinator=SimpleNamespace(single_type_managers=[])),
     )
-    # Dataclasses resolve postponed annotations through their defining module.
-    module = ModuleType(namespace["__name__"])
-    module.__dict__.update(namespace)
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    namespace = module.__dict__
-    execute_classes(VLLM / "v1/core/sched/output.py", {"SchedulerOutput", "IterationDetails"}, namespace)
-    execute_classes(VLLM / "v1/request.py", {"RequestStatus", "Request"}, namespace)
-    namespace["NativeRequest"] = namespace["Request"]
-    namespace["Request"] = TestRequest
+    monkeypatch.setattr(sched_base_mod, "EventPublisherFactory", SimpleNamespace(create=lambda *args: Mock()))
+    monkeypatch.setattr(
+        sched_base_mod,
+        "EncoderCacheManager",
+        SimpleNamespace(create_manager=lambda **kwargs: Mock()),
+    )
+    monkeypatch.setattr(sched_base_mod, "NewRequestData", fake_new_request_data)
+    monkeypatch.setattr(sched_base_mod, "check_stop", lambda request, max_model_len: False)
+    monkeypatch.setattr(sched_base_mod, "record_function_or_nullcontext", noop_context)
+
+    monkeypatch.setattr(recompute_sched_mod, "NewRequestData", fake_new_request_data)
+    monkeypatch.setattr(recompute_sched_mod, "record_function_or_nullcontext", noop_context)
+    monkeypatch.setattr(recompute_sched_mod, "vllm_version_is", lambda version: False)
+    monkeypatch.setattr(ascend_sched_output_mod, "vllm_version_is", lambda version: False)
+    monkeypatch.setattr(
+        recompute_sched_mod,
+        "get_ascend_config",
+        lambda: SimpleNamespace(finegrained_tp_config=SimpleNamespace(requires_graph=lambda config: False)),
+    )
+
+    monkeypatch.setattr(append_sched_mod, "NewRequestData", fake_new_request_data)
+    monkeypatch.setattr(append_sched_mod, "record_function_or_nullcontext", noop_context)
+
     for name in ("skip_reading_external_kv", "get_max_cache_hit_length"):
-        member = getattr(namespace["NativeRequest"], name, None)
+        member = getattr(NativeRequest, name, None)
         if member is not None:
             monkeypatch.setattr(TestRequest, name, member, raising=False)
-    execute_classes(VLLM / "v1/core/sched/interface.py", {"PauseState"}, namespace)
-    execute_classes(
-        VLLM / "v1/core/sched/request_queue.py",
-        {"SchedulingPolicy", "RequestQueue", "FCFSRequestQueue", "PriorityRequestQueue"},
-        namespace,
+
+    return SimpleNamespace(
+        AsyncDecoderAppendPrefillRecomputeScheduler=append_sched_mod.AsyncDecoderAppendPrefillRecomputeScheduler,
+        AsyncDecoderAppendPrefillScheduler=append_sched_mod.AsyncDecoderAppendPrefillScheduler,
+        AsyncDyntraLBRecomputeScheduler=recompute_sched_mod.AsyncDyntraLBRecomputeScheduler,
+        AsyncRecomputeScheduler=recompute_sched_mod.AsyncRecomputeScheduler,
+        AsyncScheduler=AsyncScheduler,
+        DecoderAppendPrefillRecomputeScheduler=append_sched_mod.DecoderAppendPrefillRecomputeScheduler,
+        DecoderAppendPrefillScheduler=append_sched_mod.DecoderAppendPrefillScheduler,
+        DyntraLBRecomputeScheduler=recompute_sched_mod.DyntraLBRecomputeScheduler,
+        FCFSRequestQueue=FCFSRequestQueue,
+        NativeRequest=NativeRequest,
+        PauseState=PauseState,
+        RecomputeScheduler=recompute_sched_mod.RecomputeScheduler,
+        RequestStatus=RequestStatus,
+        Scheduler=sched_base_mod.Scheduler,
+        SchedulerOutput=sched_output_mod.SchedulerOutput,
+        SchedulingPolicy=SchedulingPolicy,
     )
-    namespace["create_request_queue"] = lambda policy: namespace["FCFSRequestQueue"]()
-    execute_classes(VLLM / "v1/core/sched/scheduler.py", {"Scheduler"}, namespace)
-    execute_classes(VLLM / "v1/core/sched/async_scheduler.py", {"AsyncScheduler"}, namespace)
-    execute_classes(
-        SOURCE,
-        {"DecoderCacheAdmissionMixin", "DecoderAppendPrefillScheduler", "AsyncDecoderAppendPrefillScheduler"},
-        namespace,
-    )
-    namespace.update(
-        FinishReason=SimpleNamespace(STOP="stop"),
-        get_ascend_config=lambda: SimpleNamespace(
-            finegrained_tp_config=SimpleNamespace(requires_graph=lambda config: False)
-        ),
-    )
-    execute_functions(
-        ROOT / "vllm_ascend/core/recompute_scheduler.py", {"_normalize_encoder_schedule_result"}, namespace
-    )
-    execute_functions(ROOT / "vllm_ascend/core/scheduler_output.py", {"make_cached_request_data"}, namespace)
-    execute_classes(ROOT / "vllm_ascend/core/dyntra_lb_scheduler.py", {"DyntraLBPolicyMixin"}, namespace)
-    execute_classes(
-        ROOT / "vllm_ascend/core/recompute_scheduler.py",
-        {
-            "RecomputeReqInfo",
-            "RecomputeSchedulerOutput",
-            "RecomputeScheduler",
-            "AsyncRecomputeScheduler",
-            "DyntraLBRecomputeScheduler",
-            "AsyncDyntraLBRecomputeScheduler",
-        },
-        namespace,
-    )
-    execute_classes(
-        SOURCE,
-        {"DecoderAppendPrefillRecomputeScheduler", "AsyncDecoderAppendPrefillRecomputeScheduler"},
-        namespace,
-    )
-    return SimpleNamespace(**namespace)
 
 
 @pytest.fixture(
@@ -759,49 +718,19 @@ def test_plain_recompute_still_pads_first_decode(runtime):
     assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 3}
 
 
-def execute_functions(path, names, namespace):
-    tree = ast.parse(path.read_text())
-    nodes = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    assert len(nodes) == len(names)
-    # Exclude heavyweight imports inside platform validation, whose objects
-    # are supplied explicitly by the fixture instead.
-    for node in nodes:
-        node.body = [statement for statement in node.body if not isinstance(statement, (ast.Import, ast.ImportFrom))]
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), *nodes],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(path), "exec"), namespace)
-
-
 @pytest.fixture
-def platform_runtime():
-    ns = {
-        "logger": Mock(),
-        "_validate_kv_load_failure_policy": lambda config: None,
-        "refresh_block_size": Mock(),
-        "_downgrade_swa_bounded_replay": Mock(),
-        "get_current_hardware_profile": lambda: SimpleNamespace(supports=lambda _: False),
-        "HardwareCapability": SimpleNamespace(AUTO_ENABLE_CUSTOM_OPS="auto_enable_custom_ops"),
-    }
-    ns["RecomputeSchedulerConfig"] = SimpleNamespace(
-        initialize_from_config=lambda config: SimpleNamespace(**vars(config.scheduler_config))
+def platform_runtime(monkeypatch):
+    monkeypatch.setattr(platform, "logger", Mock())
+    monkeypatch.setattr(platform, "_validate_kv_load_failure_policy", lambda config: None)
+    monkeypatch.setattr(platform, "refresh_block_size", Mock())
+    monkeypatch.setattr(platform, "_downgrade_swa_bounded_replay", Mock())
+    monkeypatch.setattr(platform, "get_current_hardware_profile", lambda: SimpleNamespace(supports=lambda _: False))
+    monkeypatch.setattr(
+        recompute_sched_mod.RecomputeSchedulerConfig,
+        "initialize_from_config",
+        classmethod(lambda cls, config: SimpleNamespace(**vars(config.scheduler_config))),
     )
-    execute_functions(
-        ROOT / "vllm_ascend/platform.py",
-        {
-            "_is_decoder_append_prefill_scheduler",
-            "_get_recompute_scheduler_cls",
-            "_get_decoder_append_prefill_scheduler_cls",
-            "_get_dyntra_lb_scheduler_cls",
-            "_check_ascend_config",
-            "_setup_worker_and_scheduler",
-            "_validate_decoder_append_prefill_policies",
-            "_validate_mooncake_connector_v1_role",
-        },
-        ns,
-    )
-    return SimpleNamespace(**ns)
+    return platform
 
 
 def make_platform_config(
@@ -873,15 +802,10 @@ def test_combined_scheduler_reports_actual_recovery_state(combined, cache_runtim
     manager = cache_runtime.PreemptOffloadScheduler.__new__(cache_runtime.PreemptOffloadScheduler)
     manager._preempted_req_states = {"A": SimpleNamespace(ready=False)}
     provider = SimpleNamespace(has_preempted_request=Mock(wraps=manager.has_preempted_request))
-    connector = provider
+    connector: Any = provider
     if composite:
-        ns: dict[str, Any] = {
-            "KVConnectorBase_V1": type("KVConnectorBase_V1", (), {}),
-            "SupportsHMA": type("SupportsHMA", (), {}),
-        }
-        execute_classes(VLLM / "distributed/kv_transfer/kv_connector/v1/multi_connector.py", {"MultiConnector"}, ns)
-        connector = ns["MultiConnector"].__new__(ns["MultiConnector"])
-        connector._connectors = [object(), provider]
+        connector = MultiConnector.__new__(MultiConnector)
+        connector._connectors = [object(), provider]  # type: ignore[list-item]
     combined.connector = connector
 
     request = SimpleNamespace(request_id="A", num_preemptions=1)
@@ -905,50 +829,13 @@ def test_combined_scheduler_reports_actual_recovery_state(combined, cache_runtim
 
 @pytest.fixture
 def cache_runtime():
-    """Load real CPU block-pool/offload logic without importing torch/NPU."""
-    import contextlib
-    import itertools
-    from collections.abc import Sequence
-    from dataclasses import dataclass, field
-
-    ns = dict(
-        __name__=__name__,
-        dataclass=dataclass,
-        field=field,
-        ABC=ABC,
-        abstractmethod=abstractmethod,
-        logger=Mock(),
-        MEDIUM_GPU="GPU",
-        BlockHash=bytes,
-        BlockHashWithGroupId=bytes,
-        defaultdict=defaultdict,
-        contextlib=contextlib,
-        itertools=itertools,
-        weakref=weakref,
-        # GC tracking does not affect the cache/offload control flow under test.
-        gc_untrack=lambda obj: obj,
-        Sequence=Sequence,
-        cdiv=lambda a, b: (a + b - 1) // b,
-        FullAttentionSpec=type("FullAttentionSpec", (), {}),
-        ChunkedLocalAttentionSpec=type("ChunkedLocalAttentionSpec", (), {}),
-        UniformTypeKVCacheSpecs=type("UniformTypeKVCacheSpecs", (), {}),
-        CircularBufferSpec=type("CircularBufferSpec", (), {}),
+    """Provide real CPU block-pool and preempt-offload classes."""
+    return SimpleNamespace(
+        BlockPool=BlockPool,
+        FullAttentionManager=FullAttentionManager,
+        FullAttentionSpec=FullAttentionSpec,
+        PreemptOffloadScheduler=PreemptOffloadScheduler,
     )
-    utils = VLLM / "v1/core/kv_cache_utils.py"
-    execute_classes(utils, {"KVCacheBlock", "FreeKVCacheBlockQueue"}, ns)
-    execute_functions(utils, {"make_block_hash_with_group_id", "get_block_hash", "resolve_block_hashes"}, ns)
-    execute_functions(utils, {"resolve_dcp_kv_block_size"}, ns)
-    execute_functions(ROOT / "vllm_ascend/core/kv_cache_interface.py", {"is_circular_kv_cache_spec"}, ns)
-    execute_classes(VLLM / "v1/core/block_pool.py", {"BlockHashToBlockMap", "BlockPool"}, ns)
-    execute_classes(
-        VLLM / "v1/core/single_type_kv_cache_manager.py", {"SingleTypeKVCacheManager", "FullAttentionManager"}, ns
-    )
-    execute_classes(
-        ROOT / "vllm_ascend/distributed/kv_transfer/kv_pool/kv_offload/preempt_offload/manager.py",
-        {"TransferMeta", "PreemptedRequestState", "PreemptOffloadScheduler"},
-        ns,
-    )
-    return SimpleNamespace(**ns)
 
 
 @pytest.mark.parametrize("evict_before_b", [False, True])
@@ -963,9 +850,13 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(runtime, combined, cach
     old = pool.get_new_blocks(2)
     pool.cache_full_blocks(req, old, 0, 2, 16, 0)
     manager = cr.PreemptOffloadScheduler.__new__(cr.PreemptOffloadScheduler)
-    spec = cr.FullAttentionSpec()
-    spec.block_size = 16
-    spec.dcp_sharded = False
+    spec = cr.FullAttentionSpec(
+        block_size=16,
+        num_kv_heads=1,
+        head_size=16,
+        dtype=torch.bfloat16,
+        dcp_sharded=False,
+    )
     manager.__dict__.update(
         _gpu_block_pool=pool,
         cpu_block_pool=cpu_pool,
@@ -1083,42 +974,20 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(runtime, combined, cach
 
 
 @pytest.fixture
-def upstream_scheduler_selector(runtime, monkeypatch):
-    source = VLLM / "config/scheduler.py"
-    definition = next(
-        node
-        for node in ast.parse(source.read_text()).body
-        if isinstance(node, ast.ClassDef) and node.name == "SchedulerConfig"
-    )
-    method = next(
-        node for node in definition.body if isinstance(node, ast.FunctionDef) and node.name == "get_scheduler_cls"
-    )
-    namespace: dict[str, Any] = {}
-    module = ast.Module(
-        body=[ast.ImportFrom(module="__future__", names=[ast.alias(name="annotations")], level=0), method],
-        type_ignores=[],
-    )
-    exec(compile(ast.fix_missing_locations(module), str(source), "exec"), namespace)
-    for module_name, class_name in (
-        ("vllm.v1.core.sched.scheduler", "Scheduler"),
-        ("vllm.v1.core.sched.async_scheduler", "AsyncScheduler"),
-    ):
-        imported_module = ModuleType(module_name)
-        setattr(imported_module, class_name, getattr(runtime, class_name))
-        monkeypatch.setitem(sys.modules, module_name, imported_module)
-    return namespace["get_scheduler_cls"]
+def upstream_scheduler_selector():
+    return SchedulerConfig.get_scheduler_cls
 
 
 @pytest.mark.parametrize("async_enabled,role", [(False, None), (True, "kv_consumer")])
 def test_unspecified_scheduler_uses_upstream_default(
-    runtime, platform_runtime, upstream_scheduler_selector, async_enabled, role
+    platform_runtime, upstream_scheduler_selector, async_enabled, role
 ):
     config, ascend_config = make_platform_config(async_enabled=async_enabled, role=role)
     platform_runtime._check_ascend_config(config, ascend_config)
     platform_runtime._setup_worker_and_scheduler(config, ascend_config)
     assert config.scheduler_config.scheduler_cls is None
     assert upstream_scheduler_selector(config.scheduler_config) is (
-        runtime.AsyncScheduler if async_enabled else runtime.Scheduler
+        AsyncScheduler if async_enabled else sched_base_mod.Scheduler
     )
 
 
@@ -1257,7 +1126,7 @@ def test_append_prefill_config_rejects_conflicting_policy_before_selection(
     platform_runtime, monkeypatch, policy, reason, explicit_scheduler
 ):
     selector = Mock(wraps=platform_runtime._get_recompute_scheduler_cls)
-    monkeypatch.setitem(platform_runtime._check_ascend_config.__globals__, "_get_recompute_scheduler_cls", selector)
+    monkeypatch.setattr(platform_runtime, "_get_recompute_scheduler_cls", selector)
     selected = None
     if explicit_scheduler:
         selected = "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillScheduler"
@@ -1392,3 +1261,162 @@ def test_output_fields_follow_the_installed_worker_contract(runtime, scheduler):
     # The Recompute variants retain the original scheduler's prefix block lookup.
     if isinstance(scheduler, runtime.DecoderAppendPrefillScheduler):
         scheduler.kv_cache_manager.get_num_common_prefix_blocks.assert_not_called()
+
+
+def test_ordinary_scheduler_preserves_spec_decode_lora_and_iteration_details(runtime, ordinary_scheduler):
+    scheduler = ordinary_scheduler
+    scheduler.log_stats = True
+    scheduler.observability_config.enable_logging_iteration_details = True
+    scheduler.lora_config = SimpleNamespace(max_loras=1)
+    scheduler.num_spec_tokens = 2
+    scheduler.defer_block_free = True
+
+    miss = enqueue(runtime, scheduler, "miss", marked=True, hits=0)
+    decode = enqueue(runtime, scheduler, "decode", marked=False, hits=16)
+    decode.num_tokens = decode.num_prompt_tokens = 17
+    decode.lora_request = SimpleNamespace(lora_int_id=1)
+    decode.prefill_stats = Mock()
+    decode.record_event = Mock()
+
+    blocked_lora = enqueue(runtime, scheduler, "blocked_lora", marked=False, hits=16)
+    blocked_lora.lora_request = SimpleNamespace(lora_int_id=2)
+
+    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [
+        (scheduler.kv_cache_manager.empty_kv_cache_blocks, 0, 0),
+        (scheduler.kv_cache_manager.empty_kv_cache_blocks, 16, 0),
+    ]
+    cow_block = SimpleNamespace(block_id=7)
+    scheduler.kv_cache_manager.take_kv_cache_block_copies.return_value = ([(1, 2)], [cow_block])
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"decode": 3}
+    assert output.scheduled_spec_decode_tokens == {"decode": [-1, -1]}
+    assert output.iteration_details is not None
+    assert (output.iteration_details.num_prefill_requests, output.iteration_details.num_prefill_tokens) == (1, 3)
+    decode.prefill_stats.set.assert_called_once_with(
+        num_prompt_tokens=17, num_local_cached_tokens=16, num_external_cached_tokens=0
+    )
+    decode.record_event.assert_called_once()
+    assert scheduler.sched_step_seq == 1
+    assert list(scheduler.waiting) == [miss, blocked_lora]
+    assert set(scheduler._pending_decoder_cache_rejections) == {"miss"}
+
+
+def test_ordinary_scheduler_preserves_sub_block_connector_and_replay_contracts(runtime, ordinary_scheduler):
+    scheduler = ordinary_scheduler
+    scheduler.connector = Mock(
+        supports_divergent_local_hybrid_hits=True,
+        has_pending_block_frees=Mock(return_value=False),
+        get_external_cache_hit_sources=Mock(return_value={"remote": 16}),
+        get_loaded_kv_cache_group_ids=Mock(return_value=()),
+        build_connector_meta=Mock(return_value="kv_meta"),
+    )
+    scheduler.connector_prefix_cache_stats = Mock()
+    scheduler.aux_output_connector = Mock(
+        max_cache_hit=Mock(return_value=None),
+        cap_external_hit=Mock(side_effect=lambda req, local, ext: 0 if req.request_id == "diverged" else ext),
+        request_loading=Mock(),
+        build_connector_meta=Mock(return_value="aux_meta"),
+    )
+
+    miss = enqueue(runtime, scheduler, "miss", marked=True, hits=0)
+    pending = enqueue(runtime, scheduler, "pending", marked=False)
+    supersede = enqueue(runtime, scheduler, "supersede", marked=False)
+    enqueue(runtime, scheduler, "keep_tail", marked=False)
+    enqueue(runtime, scheduler, "diverged", marked=False)
+
+    empty = scheduler.kv_cache_manager.empty_kv_cache_blocks
+    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [
+        (empty, 0, 0),
+        (empty, 8, 8),
+    ]
+    scheduler.kv_cache_manager.get_computed_blocks_for_connector.side_effect = [
+        (empty, 0, 0, False),
+        (empty, 20, 16, False),
+        (empty, 20, 16, False),
+        (empty, 24, 8, True),
+    ]
+    scheduler.kv_cache_manager.truncate_computed_blocks.return_value = empty
+    scheduler.connector.get_num_new_matched_tokens.side_effect = [
+        (None, False),
+        (16, True),
+        (4, True),
+        (8, False),
+    ]
+
+    output = scheduler.schedule()
+
+    assert output.num_scheduled_tokens == {"keep_tail": 12, "diverged": 24}
+    assert supersede.status == runtime.RequestStatus.WAITING_FOR_REMOTE_KVS
+    assert list(scheduler.kv_holding_waiting) == [supersede]
+    assert list(scheduler.waiting) == [miss, pending]
+    scheduler.kv_cache_manager.truncate_computed_blocks.assert_called_once_with(empty, 16)
+    assert scheduler.connector_prefix_cache_stats.record.call_count == 3
+    assert output.kv_connector_metadata == "kv_meta"
+    assert output.aux_output_connector_metadata == "aux_meta"
+    assert set(scheduler._pending_decoder_cache_rejections) == {"miss"}
+
+
+def test_ordinary_scheduler_preserves_encoder_and_running_preemption_contracts(runtime, ordinary_scheduler):
+    scheduler = ordinary_scheduler
+    scheduler.policy = runtime.SchedulingPolicy.PRIORITY
+    scheduler.max_num_encoder_input_tokens = 16
+    scheduler.ec_connector = Mock(
+        ensure_cache_available=Mock(side_effect=lambda req, _: req.request_id != "stalled_mm"),
+        has_cache_item=Mock(return_value=True),
+        build_connector_meta=Mock(return_value="ec_meta"),
+    )
+    scheduler._try_schedule_encoder_inputs = Mock(
+        side_effect=[
+            ([0], 1, 12, [], []),
+            ([], 0, 16, [], []),
+            ([0], 16, 8, [1], []),
+        ]
+    )
+    scheduler._allocate_encoder_inputs = Mock()
+    scheduler._preempt_request = Mock(return_value=True)
+
+    stalled = enqueue(runtime, scheduler, "stalled_mm", marked=False)
+    victim = enqueue(runtime, scheduler, "victim_mm", marked=False)
+    winner = enqueue(runtime, scheduler, "winner", marked=False)
+    waiting_skip = enqueue(runtime, scheduler, "waiting_skip_mm", marked=False, hits=16)
+    waiting_ok = enqueue(runtime, scheduler, "waiting_ok_mm", marked=False, hits=16)
+    miss = enqueue(runtime, scheduler, "miss", marked=True, hits=0)
+
+    for req, prio in ((stalled, 1), (victim, 10), (winner, 0)):
+        scheduler.waiting.remove_request(req)
+        req.status = runtime.RequestStatus.RUNNING
+        req.num_computed_tokens = 31
+        req.num_tokens_with_spec = 32
+        req.is_prefill_chunk = False
+        req.priority = prio
+        req.arrival_time = 0
+    stalled.mm_features = ["mm"]
+    victim.has_encoder_inputs = True
+    victim.get_num_encoder_embeds = lambda idx: 4
+    waiting_skip.has_encoder_inputs = True
+    waiting_ok.has_encoder_inputs = True
+    scheduler.running = [stalled, victim, winner]
+
+    empty = scheduler.kv_cache_manager.empty_kv_cache_blocks
+    scheduler.kv_cache_manager.allocate_slots.side_effect = [empty, None, empty, empty]
+    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [
+        (empty, 16, 0),
+        (empty, 16, 0),
+        (empty, 0, 0),
+    ]
+
+    first_output = scheduler.schedule()
+    assert first_output.num_scheduled_tokens == {"winner": 1}
+    assert first_output.scheduled_encoder_inputs == {}
+    scheduler._preempt_request.assert_called_once()
+
+    scheduler.running = []
+    second_output = scheduler.schedule()
+
+    assert second_output.num_scheduled_tokens == {"waiting_ok_mm": 16}
+    assert second_output.scheduled_encoder_inputs == {"waiting_ok_mm": [0]}
+    assert second_output.ec_connector_metadata == "ec_meta"
+    assert list(scheduler.waiting) == [waiting_skip, miss]
+    assert set(scheduler._pending_decoder_cache_rejections) == {"miss"}
