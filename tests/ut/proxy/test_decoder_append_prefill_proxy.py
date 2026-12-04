@@ -8,6 +8,7 @@ import contextlib
 import copy
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -1589,8 +1590,20 @@ def unused_port() -> int:
 @contextlib.contextmanager
 def running_proxy(tmp_path, launch_mode: str, workers: int):
     port = unused_port()
+    cwd = REPO_ROOT
+    script = PROXY_SCRIPT
+    module = PROXY_MODULE
+    if launch_mode.startswith("isolated-"):
+        cwd = tmp_path / "standalone"
+        cwd.mkdir()
+        script = cwd / PROXY_SCRIPT.name
+        shutil.copyfile(PROXY_SCRIPT, script)
+        module = script.stem
+        launch_mode = launch_mode.removeprefix("isolated-")
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
     command = [sys.executable]
-    command.extend([str(PROXY_SCRIPT)] if launch_mode == "script" else ["-m", PROXY_MODULE])
+    command.extend([str(script)] if launch_mode == "script" else ["-m", module])
     command.extend(
         [
             "--host",
@@ -1611,7 +1624,7 @@ def running_proxy(tmp_path, launch_mode: str, workers: int):
         ]
     )
     with (tmp_path / f"{launch_mode}-{workers}.log").open("w+") as log:
-        process = subprocess.Popen(command, cwd=REPO_ROOT, stdout=log, stderr=log, start_new_session=True)
+        process = subprocess.Popen(command, cwd=cwd, env=env, stdout=log, stderr=log, start_new_session=True)
         try:
             with httpx.Client(base_url=f"http://127.0.0.1:{port}", trust_env=False, timeout=1.0) as client:
                 deadline = time.monotonic() + 20.0
@@ -1638,7 +1651,7 @@ def running_proxy(tmp_path, launch_mode: str, workers: int):
                     process.wait(timeout=5)
 
 
-@pytest.mark.parametrize("launch_mode", ["script", "module"])
+@pytest.mark.parametrize("launch_mode", ["script", "module", "isolated-script", "isolated-module"])
 def test_proxy_entrypoint_starts_with_its_own_scheduler(tmp_path, launch_mode):
     with running_proxy(tmp_path, launch_mode, workers=1) as (client, _):
         health = client.get("/healthcheck").json()
@@ -1648,12 +1661,13 @@ def test_proxy_entrypoint_starts_with_its_own_scheduler(tmp_path, launch_mode):
         assert health["active_sessions"] == 0
 
 
-def manager_client(port: int, action: str) -> dict:
+def manager_client(port: int, action: str, cwd: Path = REPO_ROOT) -> dict:
     # Fresh interpreters exercise Manager registration without sharing module globals.
     code = """
+import importlib
 import json
 import sys
-from examples.disaggregated_prefill_v1 import decoder_append_prefill_proxy_server as proxy
+proxy = importlib.import_module(sys.argv[3])
 
 scheduler = proxy.connect_shared_scheduler(int(sys.argv[1]))
 action = sys.argv[2]
@@ -1673,17 +1687,21 @@ elif action == "health":
     result = scheduler.healthcheck()
 print(json.dumps(result))
 """
+    module = PROXY_MODULE if cwd == REPO_ROOT else PROXY_SCRIPT.stem
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
     output = subprocess.check_output(
-        [sys.executable, "-c", code, str(port), action], cwd=REPO_ROOT, text=True, timeout=10
+        [sys.executable, "-c", code, str(port), action, module], cwd=cwd, env=env, text=True, timeout=10
     )
     return json.loads(output)
 
 
-@pytest.mark.parametrize("launch_mode", ["script", "module"])
+@pytest.mark.parametrize("launch_mode", ["script", "module", "isolated-script", "isolated-module"])
 def test_multiple_workers_share_session_owner_and_busy_guard(tmp_path, launch_mode):
     with running_proxy(tmp_path, launch_mode, workers=2) as (client, port):
-        owner = manager_client(port, "bind")
-        warm = manager_client(port, "reserve")
+        cwd = tmp_path / "standalone" if launch_mode.startswith("isolated-") else REPO_ROOT
+        owner = manager_client(port, "bind", cwd)
+        warm = manager_client(port, "reserve", cwd)
         assert warm["status"] == "warm"
         assert warm["decoder_key"] == owner["key"]
         assert warm["decoder_dp_rank"] == owner["dp_rank"] == 3
@@ -1696,14 +1714,37 @@ def test_multiple_workers_share_session_owner_and_busy_guard(tmp_path, launch_mo
         )
         assert response.status_code == 409
         assert response.json()["error"]["code"] == "session_busy"
-        health = manager_client(port, "finish")
+        health = manager_client(port, "finish", cwd)
         assert health["in_flight_sessions"] == 0
         assert health["request_num"] == 0
         assert health["active_sessions"] == 1
 
-        # Role values sent by a worker must retain their identity in the parent.
+        # Role values sent by a worker must compare equal in the parent,
+        # even when the parent defines its enum under __main__.
         removed = client.post("/instances/remove", json={"type": "decode", "instances": ["127.0.0.1:19002"]})
         assert removed.status_code == 200
-        health = manager_client(port, "health")
+        health = manager_client(port, "health", cwd)
         assert health["decode_instances"] == 0
         assert health["active_sessions"] == 0
+
+
+def test_foreign_role_preserves_prefill_priority_during_drain():
+    scheduler = proxy.SharedProxyScheduler(
+        [("127.0.0.1", 8100), ("127.0.0.1", 8101), ("127.0.0.1", 8102)], [("127.0.0.1", 8200)]
+    )
+    # Simulate the same str enum imported under a different module name.
+    role = base_proxy.ServerRole.PREFILL
+    assert role is not proxy.ServerRole.PREFILL
+    busy = scheduler.begin_request(100.0)
+    assert scheduler.remove_instances(role, [("127.0.0.1", 8102)])
+    following = scheduler.begin_request(1.0)
+    assert following["key"] != busy["key"]
+    assert following["port"] == 8101
+
+
+def test_foreign_role_preserves_prefill_affinity():
+    scheduler = proxy.SharedProxyScheduler([("127.0.0.1", 8100), ("127.0.0.1", 8101)], [("127.0.0.1", 8200)])
+    role = base_proxy.ServerRole.PREFILL
+    first = scheduler._pick_server(role, 100.0, kv_cache=True, affinity_key="conversation")
+    second = scheduler._pick_server(role, 1.0, kv_cache=True, affinity_key="conversation")
+    assert second["key"] == first["key"]

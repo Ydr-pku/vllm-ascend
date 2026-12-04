@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
 """P/D proxy with session-affine Decoder-local Append-Prefill.
 
-Run this standalone example with httpx, fastapi, anyio and uvicorn installed::
+Copy this file to any directory; no other repository files are required.
+Install httpx, fastapi, anyio and uvicorn, then run::
 
     python decoder_append_prefill_proxy_server.py \
         --host 127.0.0.1 --port 9000 --workers 1 \
@@ -29,7 +30,7 @@ requires Decoder instances to execute decode-only work.
 Restart this proxy after restarting Decoders to clear session affinity.
 --decoder-engine-epoch labels logs and responses. Each Decoder endpoint's DP
 size must match the CLI setting.
-Single-worker operation is the validated configuration; the inherited shared
+Single-worker operation is the validated configuration; the shared
 scheduler supports multiple workers but needs separate integration validation.
 SSE framing and cancellation cleanup are built in; no experiment modules or
 runtime function replacement are needed. Based on the Ascend P/D proxy example
@@ -40,15 +41,19 @@ import argparse
 import asyncio
 import base64
 import functools
+import hashlib
+import heapq
+import ipaddress
 import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from multiprocessing.managers import BaseManager
 from pathlib import Path
@@ -61,36 +66,570 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.requests import ClientDisconnect
 
-# delta for decoder_append_prefill: reuse base P/D helpers and runtime with this proxy's app and scheduler state.
-if __package__:
-    from examples.disaggregated_prefill_v1 import load_balance_proxy_server_example as base_proxy
-    from examples.disaggregated_prefill_v1.load_balance_proxy_server_example import ServerRole, WorkerRuntime
-else:
-    import load_balance_proxy_server_example as base_proxy
-    from load_balance_proxy_server_example import ServerRole, WorkerRuntime
-
-# Share stateless helpers and runtime types, while retaining this entry point's
-# own app, arguments and cross-worker scheduler state.
-extract_cached_tokens = base_proxy.extract_cached_tokens
-update_cached_tokens_in_chunk = base_proxy.update_cached_tokens_in_chunk
-encode_response_chunk = base_proxy.encode_response_chunk
-next_req_id = base_proxy.next_req_id
-calculate_prefill_score = base_proxy.calculate_prefill_score
-calculate_decode_score = base_proxy.calculate_decode_score
-server_key = base_proxy.server_key
-build_server_url = base_proxy.build_server_url
-build_base_url = base_proxy.build_base_url
-write_manager_config = base_proxy.write_manager_config
-read_manager_config = base_proxy.read_manager_config
-cleanup_manager_config = base_proxy.cleanup_manager_config
-listen_for_disconnect = base_proxy.listen_for_disconnect
-auth_headers = base_proxy.auth_headers
-send_request_to_service = base_proxy.send_request_to_service
-_abort_prefill_selection = base_proxy._abort_prefill_selection
-parse_server_addresses = base_proxy.parse_server_addresses
-
 logger = logging.getLogger(__name__)
 SSE_DONE = b"data: [DONE]\n\n"
+TAINT_PRIORITY = 1e15
+
+try:
+    import uvloop  # type: ignore[import-not-found]
+
+    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+except ImportError:
+    pass
+
+
+# P/D scheduling and HTTP helpers are kept local so this file can be copied
+# and run without the other proxy examples or their SSE parser.
+# Compare role values with ==: Manager RPC can unpickle the enum from the
+# importable module while the parent owns the class defined under __main__.
+class ServerRole(str, Enum):
+    PREFILL = "prefill"
+    DECODE = "decode"
+
+
+def extract_cached_tokens(response_json: dict) -> int | None:
+    usage = response_json.get("usage") or {}
+    prompt_tokens_details = usage.get("prompt_tokens_details") or {}
+    cached_tokens = prompt_tokens_details.get("cached_tokens")
+    return cached_tokens if isinstance(cached_tokens, int) else 0
+
+
+def update_cached_tokens_in_chunk(chunk_json: dict, cached_tokens: int | None) -> bool:
+    if cached_tokens is None:
+        return False
+    usage = chunk_json.get("usage")
+    if not isinstance(usage, dict):
+        return False
+    prompt_tokens_details = usage.get("prompt_tokens_details")
+    if not isinstance(prompt_tokens_details, dict):
+        prompt_tokens_details = {}
+    usage["prompt_tokens_details"] = prompt_tokens_details
+    prompt_tokens_details["cached_tokens"] = cached_tokens
+    return True
+
+
+def encode_response_chunk(chunk_json: dict, is_sse: bool) -> bytes:
+    chunk = json.dumps(chunk_json, ensure_ascii=False).encode("utf-8")
+    return b"data: " + chunk + b"\n\n" if is_sse else chunk
+
+
+@dataclass
+class BackendServer:
+    host: str
+    port: int
+    ordinal: int
+    active_tokens: float = 0.0
+    active_kv_cache: float = 0.0
+    heap_seq: int = 0
+
+
+@dataclass
+class RolePools:
+    """Per-role scheduling state: live servers, priority heap, and drain-isolated keys."""
+
+    servers: dict[str, BackendServer] = field(default_factory=dict)
+    heap: list[tuple[float, int, int, str]] = field(default_factory=list)
+    tainted: set[str] = field(default_factory=set)
+
+
+def setup_logging(log_level: str) -> None:
+    logging.basicConfig(
+        level=logging.WARNING,
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        force=True,
+    )
+    logger.setLevel(getattr(logging, log_level.upper()))
+
+
+def conversation_affinity_key(req_data: dict) -> str | None:
+    """Identify a conversation without hashing its growing message history."""
+    user = req_data.get("user")
+    if isinstance(user, str) and user:
+        identity = [req_data.get("model"), "session", user]
+    else:
+        messages = req_data.get("messages") or []
+        first_user_index = next((i for i, message in enumerate(messages) if message.get("role") == "user"), None)
+        if first_user_index is None:
+            return None
+        instructions = [m for m in messages[:first_user_index] if m.get("role") in ("system", "developer")]
+        identity = [req_data.get("model"), instructions, messages[first_user_index]]
+    encoded = json.dumps(identity, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def next_req_id() -> str:
+    return str(uuid.uuid4())
+
+
+def calculate_prefill_score(request_length: int) -> float:
+    length_score = request_length / 4.0
+    return length_score * 0.0345 + 120.0745
+
+
+def calculate_decode_score(request_length: int) -> float:
+    return request_length
+
+
+def normalize_host(host: str) -> str:
+    return host.replace("localhost", "0.0.0.0").replace("127.0.0.1", "0.0.0.0")
+
+
+def server_key(host: str, port: int) -> str:
+    return f"{normalize_host(host)}:{int(port)}"
+
+
+def build_server_url(host: str, port: int) -> str:
+    url = f"http://{host}:{port}"
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address):
+            url = f"http://[{host}]:{port}"
+    except Exception:
+        pass
+    return url
+
+
+def build_base_url(host: str, port: int) -> str:
+    return f"{build_server_url(host, port)}/v1"
+
+
+class LoadBalanceScheduler:
+    """Centralized mutable scheduling state shared by all uvicorn workers.
+
+    Uses lazy-deletion min-heap: on priority change, push a new entry and
+    bump the server's ``heap_seq`` counter; stale entries (whose seq does
+    not match) are skipped on pop.
+    """
+
+    def __init__(self, prefiller_instances, decoder_instances):
+        self._lock = threading.RLock()
+        self.request_num = 0
+        self.waiting_nodes: dict[str, tuple[str, tuple[str, int], int]] = {}
+        self._pools: dict[ServerRole, RolePools] = {
+            ServerRole.PREFILL: RolePools(),
+            ServerRole.DECODE: RolePools(),
+        }
+        self._ordinal = 0
+
+        for host, port in prefiller_instances:
+            self._add_server_no_lock(ServerRole.PREFILL, host, port)
+        for host, port in decoder_instances:
+            self._add_server_no_lock(ServerRole.DECODE, host, port)
+
+    def _pool(self, role: ServerRole) -> RolePools:
+        return self._pools[role]
+
+    @property
+    def prefillers(self) -> dict[str, BackendServer]:
+        return self._pool(ServerRole.PREFILL).servers
+
+    @property
+    def decoders(self) -> dict[str, BackendServer]:
+        return self._pool(ServerRole.DECODE).servers
+
+    def _next_ordinal(self) -> int:
+        ordinal = self._ordinal
+        self._ordinal += 1
+        return ordinal
+
+    def _priority(self, role: ServerRole, entry: BackendServer, key: str) -> float:
+        if key in self._pool(role).tainted:
+            return TAINT_PRIORITY
+        if role == ServerRole.PREFILL:
+            return entry.active_tokens + entry.active_kv_cache * 0.3
+        return entry.active_tokens
+
+    def _push_heap(self, role: ServerRole, key: str) -> None:
+        pool = self._pool(role)
+        entry = pool.servers[key]
+        entry.heap_seq += 1
+        heapq.heappush(pool.heap, (self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+        if len(pool.heap) > 2 * len(pool.servers):
+            self._reset_heap(role)
+
+    def _pop_valid(self, role: ServerRole) -> str:
+        pool = self._pool(role)
+        while pool.heap:
+            _, _, seq, key = heapq.heappop(pool.heap)
+            if key not in pool.servers:
+                continue
+            entry = pool.servers[key]
+            if entry.heap_seq == seq:
+                return key
+        raise RuntimeError(f"No available {role.value} servers")
+
+    def _reset_heap(self, role: ServerRole, *, bump_seq: bool = False) -> None:
+        pool = self._pool(role)
+        heap = []
+        for key, entry in pool.servers.items():
+            if bump_seq:
+                entry.heap_seq += 1
+            heap.append((self._priority(role, entry, key), entry.ordinal, entry.heap_seq, key))
+        heapq.heapify(heap)
+        pool.heap = heap
+
+    def _add_server_no_lock(self, role: ServerRole, host: str, port: int) -> bool:
+        key = server_key(host, port)
+        pool = self._pool(role)
+        if key in pool.servers:
+            return False
+        pool.servers[key] = BackendServer(host, int(port), self._next_ordinal())
+        self._push_heap(role, key)
+        return True
+
+    def get_snapshot(self) -> dict[str, list[dict[str, Any]]]:
+        with self._lock:
+            return {
+                "prefill_instances": [
+                    {"host": e.host, "port": e.port}
+                    for _, e in sorted(self.prefillers.items(), key=lambda item: item[1].ordinal)
+                ],
+                "decode_instances": [
+                    {"host": e.host, "port": e.port}
+                    for _, e in sorted(self.decoders.items(), key=lambda item: item[1].ordinal)
+                ],
+            }
+
+    def log_status(self, msg: str) -> None:
+        snapshot = self.get_snapshot()
+        logger.info(
+            "%s prefill=%s decode=%s",
+            msg,
+            [f"{s['host']}:{s['port']}" for s in snapshot["prefill_instances"]],
+            [f"{s['host']}:{s['port']}" for s in snapshot["decode_instances"]],
+        )
+
+    def healthcheck(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "status": "ok",
+                "prefill_instances": len(self.prefillers),
+                "decode_instances": len(self.decoders),
+                "request_num": self.request_num,
+            }
+
+    def _pick_server(
+        self,
+        role: ServerRole,
+        load: float,
+        *,
+        active_tokens: bool = False,
+        kv_cache: bool = False,
+        affinity_key: str | None = None,
+    ) -> dict[str, Any]:
+        if affinity_key and role == ServerRole.PREFILL:
+            pool = self._pool(role)
+            candidates = pool.servers.keys() - pool.tainted
+            if not candidates:
+                raise RuntimeError("No available prefill servers for session affinity")
+            # Rendezvous hashing is stable across workers/restarts and only
+            # remaps conversations whose chosen endpoint is removed.
+            key = max(
+                candidates,
+                key=lambda k: (hashlib.sha256((affinity_key + "\0" + k).encode("utf-8")).digest(), k),
+            )
+            logger.debug("Prefill affinity key=%s backend=%s", affinity_key[:16], key)
+        else:
+            key = self._pop_valid(role)
+        entry = self._pool(role).servers[key]
+        if active_tokens:
+            entry.active_tokens += load
+        if kv_cache:
+            entry.active_kv_cache += load
+        self._push_heap(role, key)
+        return {"key": key, "host": entry.host, "port": entry.port}
+
+    def _release_load(
+        self,
+        role: ServerRole,
+        key: str | None,
+        load: float,
+        *,
+        active_tokens: bool = False,
+        kv_cache: bool = False,
+    ) -> None:
+        if not key or key not in self._pool(role).servers:
+            return
+        entry = self._pool(role).servers[key]
+        if active_tokens:
+            entry.active_tokens -= load
+        if kv_cache:
+            entry.active_kv_cache = max(0.0, entry.active_kv_cache - load)
+        self._push_heap(role, key)
+
+    def begin_request(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
+        """Pick a prefiller, reserve KV pressure, and count this as an active request."""
+        with self._lock:
+            picked = self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
+            self.request_num += 1
+            return picked
+
+    def reserve_prefill_kv(self, load: float, affinity_key: str | None = None) -> dict[str, Any]:
+        """Pick a prefiller for recompute without bumping the active request count."""
+        with self._lock:
+            return self._pick_server(ServerRole.PREFILL, load, kv_cache=True, affinity_key=affinity_key)
+
+    def pick_decoder(self, load: float) -> dict[str, Any]:
+        with self._lock:
+            return self._pick_server(ServerRole.DECODE, load, active_tokens=True)
+
+    def release_prefill_kv(self, key: str, load: float) -> None:
+        with self._lock:
+            self._release_load(ServerRole.PREFILL, key, load, kv_cache=True)
+
+    def release_decoder(self, key: str, load: float) -> None:
+        with self._lock:
+            self._release_load(ServerRole.DECODE, key, load, active_tokens=True)
+
+    def finish_request(
+        self,
+        prefiller_key: str | None,
+        prefiller_load: float,
+        decoder_key: str | None,
+        decoder_load: float,
+        release_prefill_kv: bool,
+    ) -> None:
+        with self._lock:
+            if release_prefill_kv:
+                self._release_load(ServerRole.PREFILL, prefiller_key, prefiller_load, kv_cache=True)
+            self._release_load(ServerRole.DECODE, decoder_key, decoder_load, active_tokens=True)
+            self.request_num = max(0, self.request_num - 1)
+
+    def get_waiting_nodes(self) -> dict[str, tuple[str, tuple[str, int], int]]:
+        with self._lock:
+            return dict(self.waiting_nodes)
+
+    def add_instances(self, role: ServerRole, instances: list[tuple[str, int]]) -> list[str]:
+        waiting_nodes: list[str] = []
+        with self._lock:
+            servers = self._pool(role).servers
+            for host, port in instances:
+                key = server_key(host, port)
+                if key in servers or key in self.waiting_nodes:
+                    continue
+                self.waiting_nodes[key] = (role.value, (host, int(port)), 0)
+                waiting_nodes.append(f"{host}:{port}")
+        return waiting_nodes
+
+    def mark_waiting_retry(self, key: str, retry_count: int) -> None:
+        with self._lock:
+            if key not in self.waiting_nodes:
+                return
+            instance_type, server, _ = self.waiting_nodes[key]
+            self.waiting_nodes[key] = (instance_type, server, retry_count)
+
+    def activate_waiting_instance(self, role: ServerRole, host: str, port: int) -> None:
+        with self._lock:
+            key = server_key(host, port)
+            self.waiting_nodes.pop(key, None)
+            pool = self._pool(role)
+            if key in pool.tainted:
+                pool.tainted.discard(key)
+                self._push_heap(role, key)
+                return
+            if self._add_server_no_lock(role, host, port):
+                self.log_status(f"Add {role.value} instance: {host}:{port}.")
+
+    def drop_waiting_instance(self, key: str) -> None:
+        with self._lock:
+            self.waiting_nodes.pop(key, None)
+
+    def remove_instances(self, role: ServerRole, instances: list[tuple[str, int]]) -> bool:
+        if not instances:
+            return False
+        keys = {server_key(host, port) for host, port in instances}
+        with self._lock:
+            pool = self._pool(role)
+            if self.request_num > 0:
+                pool.tainted.update(keys)
+                self._reset_heap(role, bump_seq=True)
+                logger.warning("Start to taint %s instances %s.", role.value, sorted(keys))
+                return True
+
+            removed = False
+            for key in keys:
+                removed = pool.servers.pop(key, None) is not None or removed
+                self.waiting_nodes.pop(key, None)
+            pool.tainted.difference_update(keys)
+            if removed:
+                self._reset_heap(role, bump_seq=True)
+                self.log_status(f"Remove {role.value} instances: {sorted(keys)}.")
+            return False
+
+    def finalize_tainted_instances(self) -> None:
+        with self._lock:
+            if self.request_num != 0:
+                return
+            for role in ServerRole:
+                pool = self._pool(role)
+                if not pool.tainted:
+                    continue
+                keys = list(pool.tainted)
+                for key in keys:
+                    pool.servers.pop(key, None)
+                pool.tainted.clear()
+                self._reset_heap(role, bump_seq=True)
+                self.log_status(f"Remove {role.value} instances after drain: {keys}.")
+
+
+class WorkerRuntime:
+    def __init__(self, scheduler: Any):
+        self.scheduler = scheduler
+        self._clients: dict[ServerRole, dict[str, httpx.AsyncClient]] = {
+            ServerRole.PREFILL: {},
+            ServerRole.DECODE: {},
+        }
+        self._async_lock = asyncio.Lock()
+
+    async def schedule(self, method: str, /, *args, **kwargs) -> Any:
+        async with self._async_lock:
+            return getattr(self.scheduler, method)(*args, **kwargs)
+
+    async def get_client(self, role: ServerRole, key: str) -> httpx.AsyncClient:
+        clients = self._clients[role]
+        if key not in clients:
+            await self.sync_clients()
+        return clients[key]
+
+    async def sync_clients(self) -> None:
+        snapshot = self.scheduler.get_snapshot()
+        role_targets = {
+            ServerRole.PREFILL: {
+                server_key(s["host"], s["port"]): (s["host"], s["port"]) for s in snapshot["prefill_instances"]
+            },
+            ServerRole.DECODE: {
+                server_key(s["host"], s["port"]): (s["host"], s["port"]) for s in snapshot["decode_instances"]
+            },
+        }
+        for role, targets in role_targets.items():
+            await self._sync_clients(role, targets)
+
+    async def _sync_clients(self, role: ServerRole, targets: dict[str, tuple[str, int]]) -> None:
+        clients = self._clients[role]
+        for key in [key for key in clients if key not in targets]:
+            await clients.pop(key).aclose()
+        for key, (host, port) in targets.items():
+            if key in clients:
+                continue
+            clients[key] = httpx.AsyncClient(
+                timeout=None,
+                base_url=build_base_url(host, port),
+                limits=httpx.Limits(max_connections=100000, max_keepalive_connections=100000),
+            )
+
+    async def close(self) -> None:
+        for role in ServerRole:
+            for client in list(self._clients[role].values()):
+                await client.aclose()
+            self._clients[role].clear()
+
+
+def manager_config_path(proxy_port: int) -> Path:
+    return Path(tempfile.gettempdir()) / f"vllm_lb_proxy_manager_{proxy_port}.json"
+
+
+def write_manager_config(proxy_port: int, host: str, manager_port: int, authkey: bytes) -> None:
+    manager_config_path(proxy_port).write_text(
+        json.dumps(
+            {
+                "host": host,
+                "port": manager_port,
+                "authkey": base64.b64encode(authkey).decode("ascii"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def read_manager_config(proxy_port: int) -> dict[str, Any]:
+    path = manager_config_path(proxy_port)
+    if not path.is_file():
+        raise RuntimeError(
+            f"Manager config not found at {path}. "
+            "Start the proxy from __main__ with --workers > 1 before worker processes connect."
+        )
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def cleanup_manager_config(proxy_port: int) -> None:
+    manager_config_path(proxy_port).unlink(missing_ok=True)
+
+
+async def listen_for_disconnect(request: Request) -> None:
+    while True:
+        message = await request.receive()
+        if message["type"] == "http.disconnect":
+            break
+
+
+def auth_headers(request_id: str) -> dict[str, str]:
+    return {
+        "Authorization": f"Bearer {os.environ.get('OPENAI_API_KEY')}",
+        "X-Request-Id": request_id,
+    }
+
+
+def build_prefill_request(req_data: dict) -> dict:
+    payload = req_data.copy()
+    payload["kv_transfer_params"] = {
+        "do_remote_decode": True,
+        "do_remote_prefill": False,
+        "remote_engine_id": None,
+        "remote_block_ids": None,
+        "remote_host": None,
+        "remote_port": None,
+    }
+    payload["stream"] = False
+    payload["max_tokens"] = 1
+    payload["min_tokens"] = 1
+    if "max_completion_tokens" in payload:
+        payload["max_completion_tokens"] = 1
+    payload.pop("stream_options", None)
+    return payload
+
+
+async def send_request_to_service(
+    client: httpx.AsyncClient,
+    endpoint: str,
+    req_data: dict,
+    request_id: str,
+    max_retries: int = 3,
+    base_delay: float = 0.2,
+):
+    req_data = build_prefill_request(req_data)
+    headers = auth_headers(request_id)
+    max_attempts = max(1, max_retries)
+    for attempt in range(1, max_attempts + 1):
+        try:
+            response = await client.post(endpoint, json=req_data, headers=headers)
+            response.raise_for_status()
+            return response
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 400 or attempt == max_attempts:
+                raise
+            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, exc)
+        except httpx.RequestError as exc:
+            if attempt == max_attempts:
+                raise
+            logger.warning("Attempt %s failed for %s: %s", attempt, endpoint, exc)
+        await asyncio.sleep(base_delay * (2 ** (attempt - 1)))
+
+
+async def _abort_prefill_selection(
+    runtime: WorkerRuntime,
+    prefiller_key: str,
+    prefiller_score: float,
+    *,
+    is_initial_request: bool,
+) -> None:
+    if is_initial_request:
+        await runtime.schedule("finish_request", prefiller_key, prefiller_score, None, 0.0, release_prefill_kv=True)
+    else:
+        await runtime.schedule("release_prefill_kv", prefiller_key, prefiller_score)
+
+
+def parse_server_addresses(instances: list[str]) -> list[tuple[str, int]]:
+    return [(host, int(port)) for host, port in (instance.split(":") for instance in instances)]
 
 
 # delta for decoder_append_prefill: frame complete SSE events for admission and stream-completion handling.
@@ -212,14 +751,8 @@ class SessionAffinity:
     invalidated: bool = False
 
 
-# delta for decoder_append_prefill: reuse base logging setup and configure this proxy's logger.
-def setup_logging(log_level: str) -> None:
-    base_proxy.setup_logging(log_level)
-    logger.setLevel(getattr(logging, log_level.upper()))
-
-
 # delta for decoder_append_prefill: manage owner/rank, session TTL, and in-flight turns on the base P/D scheduler.
-class SharedProxyScheduler(base_proxy.SharedProxyScheduler):
+class SharedProxyScheduler(LoadBalanceScheduler):
     """Add session ownership to the shared P/D proxy's load scheduler."""
 
     def __init__(
@@ -409,7 +942,7 @@ class SharedProxyScheduler(base_proxy.SharedProxyScheduler):
             return False
         keys = {server_key(host, port) for host, port in instances}
         with self._lock:
-            if role is ServerRole.DECODE:
+            if role == ServerRole.DECODE:
                 self._invalidate_sessions_no_lock(keys)
             return super().remove_instances(role, instances)
 
@@ -714,7 +1247,7 @@ async def plan_request_route(request: Request, req_data: dict) -> RoutePlan:
         # Match the base proxy's header precedence and forwarded user field.
         if session_id:
             req_data["user"] = session_id
-        prefill_affinity_key = base_proxy.conversation_affinity_key(req_data)
+        prefill_affinity_key = conversation_affinity_key(req_data)
     # Client-supplied transfer metadata can refer to expired P allocations. Only
     # assign_pd may attach the metadata returned by the current P request.
     req_data.pop("kv_transfer_params", None)
