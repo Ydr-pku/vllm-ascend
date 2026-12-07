@@ -6,14 +6,9 @@ instrument the executed paths while mocking hardware and model construction.
 These tests do not establish NPU or API support.
 """
 
-import ast
-import hashlib
-import importlib
-import json
 import time
 from collections import defaultdict, deque
 from contextlib import nullcontext
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
 from unittest.mock import Mock
@@ -22,6 +17,7 @@ import pytest
 import torch
 import vllm.v1.core.sched.output as sched_output_mod
 import vllm.v1.core.sched.scheduler as sched_base_mod
+import vllm.v1.kv_cache_interface as kv_cache_interface
 from vllm.config.scheduler import SchedulerConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.v1.core.block_pool import BlockPool
@@ -29,23 +25,17 @@ from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.sched.interface import PauseState
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request as NativeRequest
 from vllm.v1.request import RequestStatus
 
 from vllm_ascend import platform
+from vllm_ascend.core import decoder_append_prefill_scheduler as append_sched_mod
 from vllm_ascend.core import recompute_scheduler as recompute_sched_mod
-from vllm_ascend.core import scheduler_output as ascend_sched_output_mod
+from vllm_ascend.core.kv_cache_interface import FullAttentionSpec
 from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.manager import (
     PreemptOffloadScheduler,
 )
-
-ROOT = Path(__file__).resolve().parents[3]
-SOURCE = ROOT / "vllm_ascend/core/decoder_append_prefill_scheduler.py"
-COPY_BASELINE_VLLM_REVISION = "c410543d9ffff03f5f6c4a8c0ae1d3ad082c4a15"
-# Generated independently from Scheduler.schedule in the declared copy baseline.
-# Decoder Append-Prefill targets the verified vLLM main revision above.
-COPY_BASELINE_SCHEDULE_SHA256 = "4b33217bfdf8ae52504df41940dff136531e2b6002494fc4df16037215294d96"
 
 
 class Output(SimpleNamespace):
@@ -77,11 +67,6 @@ class TestRequest(SimpleNamespace):
 
 @pytest.fixture
 def runtime(monkeypatch):
-    # The release CPU lane lacks the verified main scheduler's output API.
-    if not hasattr(sched_output_mod, "IterationDetails"):
-        pytest.skip("Scheduler runtime tests require the verified vLLM main API (IterationDetails).")
-
-    append_sched_mod = importlib.import_module("vllm_ascend.core.decoder_append_prefill_scheduler")
     fake_new_request_data = SimpleNamespace(from_request=lambda request, *args, **kwargs: request)
     noop_context = lambda *args: nullcontext()
 
@@ -102,16 +87,11 @@ def runtime(monkeypatch):
 
     monkeypatch.setattr(recompute_sched_mod, "NewRequestData", fake_new_request_data)
     monkeypatch.setattr(recompute_sched_mod, "record_function_or_nullcontext", noop_context)
-    monkeypatch.setattr(recompute_sched_mod, "vllm_version_is", lambda version: False)
-    monkeypatch.setattr(ascend_sched_output_mod, "vllm_version_is", lambda version: False)
     monkeypatch.setattr(
         recompute_sched_mod,
         "get_ascend_config",
         lambda: SimpleNamespace(finegrained_tp_config=SimpleNamespace(requires_graph=lambda config: False)),
     )
-
-    monkeypatch.setattr(append_sched_mod, "NewRequestData", fake_new_request_data)
-    monkeypatch.setattr(append_sched_mod, "record_function_or_nullcontext", noop_context)
 
     for name in ("skip_reading_external_kv", "get_max_cache_hit_length"):
         member = getattr(NativeRequest, name, None)
@@ -164,6 +144,7 @@ def make_scheduler(runtime, class_name):
         additional_config={},
         scheduler_config=SimpleNamespace(
             max_num_seqs=16,
+            prefill_schedule_interval=1,
             max_num_active_seqs=None,
             max_async_kv_loads_per_step=0,
             max_num_inflight_kv_loads=None,
@@ -216,6 +197,7 @@ def make_scheduler(runtime, class_name):
         ec_transfer_config=None,
         speculative_config=None,
         num_scheduled_spec_tokens=0,
+        num_speculative_tokens=0,
         num_lookahead_tokens=0,
         num_hash_lookahead_tokens=0,
         num_prefill_lookahead_tokens=1,
@@ -271,7 +253,6 @@ def make_scheduler(runtime, class_name):
         num_prefill_lookahead=1,
         max_model_len=256,
         block_size=16,
-        log_stats=False,
         return_sampling_mask=False,
         is_mm_encoder_only=False,
         structured_output_manager=Mock(accept_tokens=Mock(return_value=True)),
@@ -324,6 +305,7 @@ def enqueue(runtime, scheduler, request_id="miss", *, marked=True, hits=0, outpu
         num_stale_output_tokens=0,
         num_in_flight_tokens=0,
         num_output_placeholders=0,
+        num_output_placeholder_steps=0,
         next_decode_eligible_step=0,
         drop_stale_output=False,
         lora_request=None,
@@ -349,6 +331,7 @@ def enqueue(runtime, scheduler, request_id="miss", *, marked=True, hits=0, outpu
         pooling_params=None,
         stop_reason=None,
         num_nans_in_logits=0,
+        spec_decode_metrics=None,
     )
     if hasattr(runtime.NativeRequest, "skip_reading_external_kv"):
         request.prefix_cache_hit_limit = None
@@ -365,18 +348,7 @@ def enqueue(runtime, scheduler, request_id="miss", *, marked=True, hits=0, outpu
 
 
 def empty_model_output():
-    return SimpleNamespace(
-        req_ids=[],
-        sampled_token_ids=[],
-        logprobs=None,
-        prompt_logprobs_dict={},
-        prompt_token_id_logprobs_dict={},
-        pooler_output=None,
-        num_nans_in_logits=None,
-        kv_connector_output=None,
-        ec_connector_output=None,
-        cudagraph_stats=None,
-    )
+    return ModelRunnerOutput(req_ids=[])
 
 
 @pytest.mark.parametrize("hits,replay_tokens", [(0, 0), (16, 16), (16, 32)])
@@ -515,53 +487,6 @@ def test_cache_miss_is_deferred_while_kv_holding_request_is_admitted(runtime, sc
     assert not scheduler.waiting and not scheduler.kv_holding_waiting and not scheduler.deferred_waiting
 
 
-def canonical_ast(node):
-    if isinstance(node, ast.AST):
-        # Python 3.12 added empty type_params fields to FunctionDef.
-        return [
-            type(node).__name__,
-            [(name, canonical_ast(value)) for name, value in ast.iter_fields(node) if name != "type_params" or value],
-        ]
-    if isinstance(node, list):
-        return [canonical_ast(value) for value in node]
-    return node
-
-
-def test_only_documented_admission_deltas_change_schedule():
-    """Check the feature's declared copy baseline, independent of the lane."""
-    tree = ast.parse(SOURCE.read_text())
-    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "DecoderAppendPrefillScheduler")
-    schedule = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "schedule")
-
-    class StripAdmission(ast.NodeTransformer):
-        def visit_AnnAssign(self, node):
-            if ast.unparse(node.target) == "self.rejected_requests":
-                return None
-            return self.generic_visit(node)
-
-        def visit_If(self, node):
-            condition = ast.unparse(node.test)
-            if "_is_pending_decoder_cache_rejection" in condition or "_should_reject_decoder_cache_miss" in condition:
-                return None
-            return self.generic_visit(node)
-
-        def visit_Expr(self, node):
-            call = node.value
-            if (
-                isinstance(call, ast.Call)
-                and isinstance(call.func, ast.Attribute)
-                and call.func.attr == "_record_decoder_cache_rejections"
-            ):
-                return None
-            return self.generic_visit(node)
-
-    actual = StripAdmission().visit(schedule)
-    docstring = ast.get_docstring(tree)
-    assert docstring is not None and COPY_BASELINE_VLLM_REVISION in docstring
-    encoded = json.dumps(canonical_ast(actual), separators=(",", ":")).encode()
-    assert hashlib.sha256(encoded).hexdigest() == COPY_BASELINE_SCHEDULE_SHA256
-
-
 def test_inflight_preempted_output_is_delivered_before_cache_loss(runtime, scheduler):
     req = enqueue(runtime, scheduler, hits=16)
     first = scheduler.schedule()
@@ -589,9 +514,11 @@ def test_inflight_preempted_output_is_delivered_before_cache_loss(runtime, sched
 
 def test_mixed_batch_delivers_normal_output_and_rejection(runtime, scheduler):
     enqueue(runtime, scheduler)
-    normal = enqueue(runtime, scheduler, "normal", marked=False)
+    normal = enqueue(runtime, scheduler, "normal", hits=16)
+    empty = scheduler.kv_cache_manager.empty_kv_cache_blocks
+    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [(empty, 0, 0), (empty, 16, 0)]
     output = scheduler.schedule()
-    assert output.num_scheduled_tokens == {"normal": 32}
+    assert output.num_scheduled_tokens == {"normal": 16}
     model_output = empty_model_output()
     model_output.sampled_token_ids = [[42]]
     model_output.req_ids = ["normal"]
@@ -959,7 +886,14 @@ def test_restored_a_finishes_and_b_reuses_new_npu_blocks(runtime, combined, cach
     if evict_before_b:
         pool.get_new_blocks(pool.get_num_free_blocks())
     # B's actual APC lookup traverses real hashes and the real block pool.
-    blocks, hits = cr.FullAttentionManager.find_longest_cache_hit(req.block_hashes, 32, [0], pool, spec, False, 16)
+    if hasattr(kv_cache_interface, "ManagerConfig"):
+        lookup_args = (
+            spec.block_size,
+            kv_cache_interface.ManagerConfig(FullAttentionManager, FullAttentionManager.Params()),
+        )
+    else:
+        lookup_args = (spec, False)
+    blocks, hits = cr.FullAttentionManager.find_longest_cache_hit(req.block_hashes, 32, [0], pool, *lookup_args, 16)
     assert hits == (0 if evict_before_b else 32)
     b = enqueue(runtime, combined, "B", hits=hits)
     combined.kv_cache_manager.get_computed_blocks.return_value = (SimpleNamespace(blocks=blocks), hits, 0)
@@ -1163,7 +1097,21 @@ def test_auxiliary_cache_hit_bound_reaches_local_lookup(
     scheduler = ordinary_scheduler
     scheduler.prefix_replay_tokens = replay_tokens
     req = enqueue(runtime, scheduler, marked=marked, hits=16)
-    scheduler.aux_output_connector = Mock(max_cache_hit=Mock(return_value=16))
+    req.resumable = True
+    req.block_hashes = ["stale"]
+
+    def rebuild_hashes():
+        assert not req.block_hashes
+        req.block_hashes.append("current")
+
+    req.update_block_hashes = rebuild_hashes
+    scheduler.num_hash_lookahead_tokens = 1
+
+    def cache_bound(request):
+        assert request.block_hashes == ["current"]
+        return 16
+
+    scheduler.aux_output_connector = Mock(max_cache_hit=cache_bound)
     output = scheduler.schedule()
     scheduler.kv_cache_manager.get_computed_blocks.assert_called_once_with(req, 16)
     assert output.num_scheduled_tokens == {req.request_id: expected_tokens}
@@ -1258,165 +1206,23 @@ def test_output_fields_follow_the_installed_worker_contract(runtime, scheduler):
         assert scheduler.decode_stagger == 1
     assert output.num_scheduled_tokens == {req.request_id: 16}
     assert output.encoder_input_updates == {}
-    # The Recompute variants retain the original scheduler's prefix block lookup.
     if isinstance(scheduler, runtime.DecoderAppendPrefillScheduler):
-        scheduler.kv_cache_manager.get_num_common_prefix_blocks.assert_not_called()
+        assert type(scheduler).schedule is runtime.Scheduler.schedule
 
 
-def test_ordinary_scheduler_preserves_spec_decode_lora_and_iteration_details(runtime, ordinary_scheduler):
+def test_marked_request_waits_for_lora_capacity_before_cache_lookup(runtime, ordinary_scheduler):
     scheduler = ordinary_scheduler
-    scheduler.log_stats = True
-    scheduler.observability_config.enable_logging_iteration_details = True
     scheduler.lora_config = SimpleNamespace(max_loras=1)
-    scheduler.num_spec_tokens = 2
-    scheduler.defer_block_free = True
-
-    miss = enqueue(runtime, scheduler, "miss", marked=True, hits=0)
-    decode = enqueue(runtime, scheduler, "decode", marked=False, hits=16)
-    decode.num_tokens = decode.num_prompt_tokens = 17
-    decode.lora_request = SimpleNamespace(lora_int_id=1)
-    decode.prefill_stats = Mock()
-    decode.record_event = Mock()
-
-    blocked_lora = enqueue(runtime, scheduler, "blocked_lora", marked=False, hits=16)
-    blocked_lora.lora_request = SimpleNamespace(lora_int_id=2)
-
-    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [
-        (scheduler.kv_cache_manager.empty_kv_cache_blocks, 0, 0),
-        (scheduler.kv_cache_manager.empty_kv_cache_blocks, 16, 0),
-    ]
-    cow_block = SimpleNamespace(block_id=7)
-    scheduler.kv_cache_manager.take_kv_cache_block_copies.return_value = ([(1, 2)], [cow_block])
+    first = enqueue(runtime, scheduler, "first", hits=16)
+    first.lora_request = SimpleNamespace(lora_int_id=1)
+    blocked = enqueue(runtime, scheduler, "blocked")
+    blocked.lora_request = SimpleNamespace(lora_int_id=2)
+    empty = scheduler.kv_cache_manager.empty_kv_cache_blocks
+    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [(empty, 16, 0)]
 
     output = scheduler.schedule()
 
-    assert output.num_scheduled_tokens == {"decode": 3}
-    assert output.scheduled_spec_decode_tokens == {"decode": [-1, -1]}
-    assert output.iteration_details is not None
-    assert (output.iteration_details.num_prefill_requests, output.iteration_details.num_prefill_tokens) == (1, 3)
-    decode.prefill_stats.set.assert_called_once_with(
-        num_prompt_tokens=17, num_local_cached_tokens=16, num_external_cached_tokens=0
-    )
-    decode.record_event.assert_called_once()
-    assert scheduler.sched_step_seq == 1
-    assert list(scheduler.waiting) == [miss, blocked_lora]
-    assert set(scheduler._pending_decoder_cache_rejections) == {"miss"}
-
-
-def test_ordinary_scheduler_preserves_sub_block_connector_and_replay_contracts(runtime, ordinary_scheduler):
-    scheduler = ordinary_scheduler
-    scheduler.connector = Mock(
-        supports_divergent_local_hybrid_hits=True,
-        has_pending_block_frees=Mock(return_value=False),
-        get_external_cache_hit_sources=Mock(return_value={"remote": 16}),
-        get_loaded_kv_cache_group_ids=Mock(return_value=()),
-        build_connector_meta=Mock(return_value="kv_meta"),
-    )
-    scheduler.connector_prefix_cache_stats = Mock()
-    scheduler.aux_output_connector = Mock(
-        max_cache_hit=Mock(return_value=None),
-        cap_external_hit=Mock(side_effect=lambda req, local, ext: 0 if req.request_id == "diverged" else ext),
-        request_loading=Mock(),
-        build_connector_meta=Mock(return_value="aux_meta"),
-    )
-
-    miss = enqueue(runtime, scheduler, "miss", marked=True, hits=0)
-    pending = enqueue(runtime, scheduler, "pending", marked=False)
-    supersede = enqueue(runtime, scheduler, "supersede", marked=False)
-    enqueue(runtime, scheduler, "keep_tail", marked=False)
-    enqueue(runtime, scheduler, "diverged", marked=False)
-
-    empty = scheduler.kv_cache_manager.empty_kv_cache_blocks
-    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [
-        (empty, 0, 0),
-        (empty, 8, 8),
-    ]
-    scheduler.kv_cache_manager.get_computed_blocks_for_connector.side_effect = [
-        (empty, 0, 0, False),
-        (empty, 20, 16, False),
-        (empty, 20, 16, False),
-        (empty, 24, 8, True),
-    ]
-    scheduler.kv_cache_manager.truncate_computed_blocks.return_value = empty
-    scheduler.connector.get_num_new_matched_tokens.side_effect = [
-        (None, False),
-        (16, True),
-        (4, True),
-        (8, False),
-    ]
-
-    output = scheduler.schedule()
-
-    assert output.num_scheduled_tokens == {"keep_tail": 12, "diverged": 24}
-    assert supersede.status == runtime.RequestStatus.WAITING_FOR_REMOTE_KVS
-    assert list(scheduler.kv_holding_waiting) == [supersede]
-    assert list(scheduler.waiting) == [miss, pending]
-    scheduler.kv_cache_manager.truncate_computed_blocks.assert_called_once_with(empty, 16)
-    assert scheduler.connector_prefix_cache_stats.record.call_count == 3
-    assert output.kv_connector_metadata == "kv_meta"
-    assert output.aux_output_connector_metadata == "aux_meta"
-    assert set(scheduler._pending_decoder_cache_rejections) == {"miss"}
-
-
-def test_ordinary_scheduler_preserves_encoder_and_running_preemption_contracts(runtime, ordinary_scheduler):
-    scheduler = ordinary_scheduler
-    scheduler.policy = runtime.SchedulingPolicy.PRIORITY
-    scheduler.max_num_encoder_input_tokens = 16
-    scheduler.ec_connector = Mock(
-        ensure_cache_available=Mock(side_effect=lambda req, _: req.request_id != "stalled_mm"),
-        has_cache_item=Mock(return_value=True),
-        build_connector_meta=Mock(return_value="ec_meta"),
-    )
-    scheduler._try_schedule_encoder_inputs = Mock(
-        side_effect=[
-            ([0], 1, 12, [], []),
-            ([], 0, 16, [], []),
-            ([0], 16, 8, [1], []),
-        ]
-    )
-    scheduler._allocate_encoder_inputs = Mock()
-    scheduler._preempt_request = Mock(return_value=True)
-
-    stalled = enqueue(runtime, scheduler, "stalled_mm", marked=False)
-    victim = enqueue(runtime, scheduler, "victim_mm", marked=False)
-    winner = enqueue(runtime, scheduler, "winner", marked=False)
-    waiting_skip = enqueue(runtime, scheduler, "waiting_skip_mm", marked=False, hits=16)
-    waiting_ok = enqueue(runtime, scheduler, "waiting_ok_mm", marked=False, hits=16)
-    miss = enqueue(runtime, scheduler, "miss", marked=True, hits=0)
-
-    for req, prio in ((stalled, 1), (victim, 10), (winner, 0)):
-        scheduler.waiting.remove_request(req)
-        req.status = runtime.RequestStatus.RUNNING
-        req.num_computed_tokens = 31
-        req.num_tokens_with_spec = 32
-        req.is_prefill_chunk = False
-        req.priority = prio
-        req.arrival_time = 0
-    stalled.mm_features = ["mm"]
-    victim.has_encoder_inputs = True
-    victim.get_num_encoder_embeds = lambda idx: 4
-    waiting_skip.has_encoder_inputs = True
-    waiting_ok.has_encoder_inputs = True
-    scheduler.running = [stalled, victim, winner]
-
-    empty = scheduler.kv_cache_manager.empty_kv_cache_blocks
-    scheduler.kv_cache_manager.allocate_slots.side_effect = [empty, None, empty, empty]
-    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [
-        (empty, 16, 0),
-        (empty, 16, 0),
-        (empty, 0, 0),
-    ]
-
-    first_output = scheduler.schedule()
-    assert first_output.num_scheduled_tokens == {"winner": 1}
-    assert first_output.scheduled_encoder_inputs == {}
-    scheduler._preempt_request.assert_called_once()
-
-    scheduler.running = []
-    second_output = scheduler.schedule()
-
-    assert second_output.num_scheduled_tokens == {"waiting_ok_mm": 16}
-    assert second_output.scheduled_encoder_inputs == {"waiting_ok_mm": [0]}
-    assert second_output.ec_connector_metadata == "ec_meta"
-    assert list(scheduler.waiting) == [waiting_skip, miss]
-    assert set(scheduler._pending_decoder_cache_rejections) == {"miss"}
+    assert output.num_scheduled_tokens == {"first": 16}
+    scheduler.kv_cache_manager.get_computed_blocks.assert_called_once_with(first, None)
+    assert list(scheduler.waiting) == [blocked]
+    assert not scheduler._pending_decoder_cache_rejections
