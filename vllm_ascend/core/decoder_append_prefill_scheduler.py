@@ -63,6 +63,8 @@ class DecoderCacheAdmissionMixin(_SchedulerBase):
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         if not self._requires_decoder_cache_hit(request):
             return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        if max_cache_hit_length is None and self.aux_output_connector is not None:
+            max_cache_hit_length = self.aux_output_connector.max_cache_hit(request)
         # Divergent hybrid hits are only valid with connector assistance. Use
         # the common resumable boundary for a strictly local request instead.
         blocks, num_local, shared_boundary = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)
@@ -152,8 +154,7 @@ class DecoderAppendPrefillScheduler(DecoderCacheAdmissionMixin, Scheduler):
         if request.resumable and self.num_hash_lookahead_tokens:
             request.block_hashes.clear()
             request.update_block_hashes()
-        bound = self.aux_output_connector.max_cache_hit(request) if self.aux_output_connector is not None else None
-        prefix = super()._get_local_prefix_cache_hit(request, bound)
+        prefix = super()._get_local_prefix_cache_hit(request)
         if self._should_reject_decoder_cache_miss(request, prefix[1]):
             self._pending_decoder_cache_rejections[request.request_id] = request
             self._step_rejections.append(request)

@@ -1723,6 +1723,7 @@ async def handle_completions_impl(api: str, request: Request):
             completion_tokens = 0
             reported_prefiller_cached_tokens = instance_info.prefiller_cached_tokens
             stream_succeeded = False
+            stream_had_error = False
             local_admission_pending = stream_flag and instance_info.route_mode is RouteMode.DECODER_LOCAL
             pending_admission_chunks: list[bytes] = []
 
@@ -1794,6 +1795,9 @@ async def handle_completions_impl(api: str, request: Request):
                                 "prefiller" if instance_info.prefiller_key is not None else "decoder"
                             ),
                         }
+                        if stream_flag and chunk_json.get("error") is not None:
+                            # vLLM can finish an error event with a normal [DONE].
+                            stream_had_error = True
                         choices = chunk_json.get("choices", [])
                         if not choices or not stream_flag:
                             update_cached_tokens_in_chunk(chunk_json, reported_prefiller_cached_tokens)
@@ -1964,7 +1968,7 @@ async def handle_completions_impl(api: str, request: Request):
                                 yield pending_chunk
                             pending_admission_chunks.clear()
                         yield chunk
-                stream_succeeded = True
+                stream_succeeded = not stream_had_error
             except asyncio.CancelledError:
                 logger.warning(
                     "Streaming from decoder %s:%s was cancelled; releasing request %s resources",

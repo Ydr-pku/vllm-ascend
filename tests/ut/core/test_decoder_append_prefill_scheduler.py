@@ -1117,6 +1117,22 @@ def test_auxiliary_cache_hit_bound_reaches_local_lookup(
     assert output.num_scheduled_tokens == {req.request_id: expected_tokens}
 
 
+def test_recompute_rejects_local_hit_when_auxiliary_cache_is_empty(runtime, combined):
+    req = enqueue(runtime, combined, hits=16)
+    manager = combined.kv_cache_manager
+    combined.aux_output_connector = Mock(max_cache_hit=Mock(return_value=0))
+
+    def computed_blocks(request, bound=None):
+        usable_tokens = 16 if bound is None else min(16, bound)
+        return manager.empty_kv_cache_blocks, usable_tokens, 0
+
+    manager.get_computed_blocks.side_effect = computed_blocks
+    output = combined.schedule()
+    manager.get_computed_blocks.assert_called_once_with(req, 0)
+    assert not output.num_scheduled_tokens
+    manager.allocate_slots.assert_not_called()
+
+
 def test_async_kv_load_waits_for_its_fence(runtime, ordinary_scheduler):
     scheduler = ordinary_scheduler
     req = enqueue(runtime, scheduler, marked=False)

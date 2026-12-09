@@ -1475,6 +1475,28 @@ async def test_closing_framed_stream_closes_transport():
 
 
 @pytest.mark.asyncio
+async def test_backend_sse_error_keeps_first_turn_cold(monkeypatch):
+    scheduler = make_scheduler()
+    runtime, _ = install_mock_backends(monkeypatch, scheduler)
+    error = {"message": "backend generation failed", "type": "server_error"}
+
+    async def failed_stream(*args, **kwargs):
+        yield {"error": error}
+        yield proxy.SSE_DONE
+
+    monkeypatch.setattr(proxy, "stream_service_response", failed_stream)
+    try:
+        request = FakeRequest({"X-Session-ID": "session-1"}, {"prompt": "hello", "stream": True})
+        response = await proxy.handle_completions_impl("/completions", request)
+        event, done = [chunk async for chunk in response.body_iterator]
+        assert json.loads(event[6:])["error"] == error
+        assert done == proxy.SSE_DONE
+        assert scheduler.reserve_session("session-1", 60)["status"] == "cold"
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_incomplete_event_then_disconnect_never_retries():
     calls = []
 
