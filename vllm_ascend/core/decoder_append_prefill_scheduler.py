@@ -132,6 +132,25 @@ class DecoderAppendPrefillScheduler(DecoderCacheAdmissionMixin, Scheduler):
         super().__init__(*args, **kwargs)
         self._step_rejections: list[Request] = []
         self._admitted_prefix: tuple[Request, tuple[KVCacheBlocks, int, int, bool]] | None = None
+        self._running_lora_ids: set[int] = set()
+        self._lora_scan_step = -1
+        self._lora_scan_offset = 0
+
+    def _running_loras_for_admission(self) -> set[int]:
+        if self._lora_scan_step != self.current_step:
+            self._running_lora_ids.clear()
+            self._lora_scan_offset = 0
+            self._lora_scan_step = self.current_step
+
+        # During the upstream waiting loop, running only grows by appending
+        # admitted requests, including ones that bypass local cache admission.
+        count = len(self.running)
+        for index in range(self._lora_scan_offset, count):
+            lora = self.running[index].lora_request
+            if lora is not None and lora.lora_int_id > 0:
+                self._running_lora_ids.add(lora.lora_int_id)
+        self._lora_scan_offset = count
+        return self._running_lora_ids
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         self._admitted_prefix = None
@@ -144,11 +163,7 @@ class DecoderAppendPrefillScheduler(DecoderCacheAdmissionMixin, Scheduler):
         if request.num_stale_output_tokens and not request.drop_stale_output:
             return False
         if self.lora_config and request.lora_request:
-            running_loras = {
-                req.lora_request.lora_int_id
-                for req in self.running
-                if req.lora_request and req.lora_request.lora_int_id > 0
-            }
+            running_loras = self._running_loras_for_admission()
             if (
                 len(running_loras) == self.lora_config.max_loras
                 and request.lora_request.lora_int_id not in running_loras

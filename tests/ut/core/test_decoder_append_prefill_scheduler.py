@@ -11,7 +11,7 @@ from collections import defaultdict, deque
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any, ClassVar
-from unittest.mock import Mock
+from unittest.mock import Mock, PropertyMock
 
 import pytest
 import torch
@@ -1236,15 +1236,25 @@ def test_marked_request_waits_for_lora_capacity_before_cache_lookup(runtime, ord
     scheduler = ordinary_scheduler
     scheduler.lora_config = SimpleNamespace(max_loras=1)
     first = enqueue(runtime, scheduler, "first", hits=16)
-    first.lora_request = SimpleNamespace(lora_int_id=1)
-    blocked = enqueue(runtime, scheduler, "blocked")
-    blocked.lora_request = SimpleNamespace(lora_int_id=2)
+    first.lora_request = Mock()
+    adapter_id = PropertyMock(return_value=1)
+    type(first.lora_request).lora_int_id = adapter_id
+    blocked = [enqueue(runtime, scheduler, f"blocked-{i}") for i in range(8)]
+    for req in blocked:
+        req.lora_request = SimpleNamespace(lora_int_id=2)
     empty = scheduler.kv_cache_manager.empty_kv_cache_blocks
-    scheduler.kv_cache_manager.get_computed_blocks.side_effect = [(empty, 16, 0)]
+    lookup = scheduler.kv_cache_manager.get_computed_blocks
+    lookup.side_effect = [(empty, 16, 0)] + [(empty, 0, 0)] * len(blocked)
 
     output = scheduler.schedule()
-
     assert output.num_scheduled_tokens == {"first": 16}
-    scheduler.kv_cache_manager.get_computed_blocks.assert_called_once_with(first, None)
-    assert list(scheduler.waiting) == [blocked]
-    assert not scheduler._pending_decoder_cache_rejections
+    lookup.assert_called_once_with(first, None)
+    assert list(scheduler.waiting) == blocked
+    # Checking each waiting request must not rescan the admitted adapter.
+    assert adapter_id.call_count < len(blocked)
+
+    scheduler.finish_requests(first.request_id, runtime.RequestStatus.FINISHED_ABORTED)
+    next_step = scheduler.schedule()
+    assert not next_step.num_scheduled_tokens
+    result = scheduler.update_from_output(next_step, empty_model_output())
+    assert {item.request_id: item.stop_reason for item in result[2].outputs} == {req.request_id: -1 for req in blocked}
