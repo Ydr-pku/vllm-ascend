@@ -2335,6 +2335,8 @@ def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:
             "Decoder append-prefill is only supported on PD-disaggregated D nodes "
             f"(kv_role='kv_consumer', but got kv_role={kv_role!r})."
         )
+    if not vllm_config.cache_config.enable_prefix_caching:
+        raise ValueError("Decoder append-prefill requires --enable-prefix-caching on the Decoder.")
     selected = vllm_config.scheduler_config.scheduler_cls
     if not _is_decoder_append_prefill_scheduler(selected):
         return

@@ -1418,7 +1418,7 @@ async def assign_pd(
     args = get_global_args()
     prefiller_score = calculate_prefill_score(request_length)
     decoder_score = calculate_decode_score(request_length)
-    request_id = next_req_id()
+    request_id = req_data.get("request_id") or next_req_id()
     pick_prefill = "begin_request" if is_initial_request else "reserve_prefill_kv"
     prefiller = await runtime.schedule(pick_prefill, prefiller_score, prefill_affinity_key)
     prefiller_key = prefiller["key"]
@@ -1498,7 +1498,7 @@ async def assign_decoder_local(
     return InstanceInfo(
         route_mode=RouteMode.DECODER_LOCAL,
         route_reason=route.reason,
-        request_id=next_req_id(),
+        request_id=req_data.get("request_id") or next_req_id(),
         session_id=route.session_id,
         prefill_affinity_key=route.prefill_affinity_key,
         decoder_key=decoder["key"],
@@ -1617,6 +1617,8 @@ async def handle_completions_impl(api: str, request: Request):
     released_kv = False
     try:
         req_data = await request.json()
+        if request_id := request.headers.get("X-Request-Id"):
+            req_data["request_id"] = request_id
         req_body = await request.body()
         request_length = len(req_body)
         try:

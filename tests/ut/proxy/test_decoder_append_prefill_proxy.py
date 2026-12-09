@@ -443,6 +443,7 @@ async def test_cold_and_warm_local_send_only_trusted_decoder_rank(monkeypatch):
     session_headers = {"X-Session-ID": "experiment-session", "X-data-parallel-rank": "99"}
     payload = {
         "prompt": "prefix and append",
+        "request_id": "body-trace",
         "kv_transfer_params": {"remote_engine_id": "expired-client-engine"},
     }
     try:
@@ -453,7 +454,7 @@ async def test_cold_and_warm_local_send_only_trusted_decoder_rank(monkeypatch):
         assert cold_body["usage"]["prompt_tokens_details"]["cached_tokens"] == 128
         warm_local, local_body = await consume_proxy_response(
             FakeRequest(
-                {**session_headers},
+                {**session_headers, "X-Request-Id": "header-trace"},
                 payload,
             )
         )
@@ -464,6 +465,7 @@ async def test_cold_and_warm_local_send_only_trusted_decoder_rank(monkeypatch):
         assert local_body["proxy_metrics"]["recovered"] is False
         assert local_body["proxy_metrics"]["cached_tokens_source"] == "decoder"
         assert [port for port, _, _ in seen] == [8100, 8200, 8200]
+        assert [headers["x-request-id"] for _, headers, _ in seen] == ["body-trace", "body-trace", "header-trace"]
         for port, headers, body in seen:
             if port == 8100:
                 assert "x-data-parallel-rank" not in headers
@@ -927,7 +929,7 @@ async def test_admission_miss_runs_d_p_d_with_original_request(monkeypatch, stre
     try:
         response = await proxy.handle_completions_impl(
             "/chat/completions" if chat else "/completions",
-            FakeRequest({"X-Session-ID": "session-1"}, payload),
+            FakeRequest({"X-Session-ID": "session-1", "X-Request-Id": "fallback-trace"}, payload),
         )
         chunks = [chunk async for chunk in response.body_iterator]
         result = json.loads(chunks[0][6:] if stream else chunks[0])
@@ -936,6 +938,7 @@ async def test_admission_miss_runs_d_p_d_with_original_request(monkeypatch, stre
         output_text = output_choice["delta" if stream else "message"]["content"] if chat else output_choice["text"]
         assert output_text == ("prefix answer" if echo else "answer")
         for port, headers, body in seen:
+            assert headers["x-request-id"] == "fallback-trace"
             assert body.get("prompt") == original.get("prompt")
             assert body.get("messages") == original.get("messages")
             assert body["cache_salt"] == original["cache_salt"]

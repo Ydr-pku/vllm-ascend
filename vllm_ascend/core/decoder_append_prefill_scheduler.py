@@ -97,7 +97,8 @@ class DecoderCacheAdmissionMixin(_SchedulerBase):
             request_id = request.request_id
             if self._is_pending_decoder_cache_rejection(request):
                 del self._pending_decoder_cache_rejections[request_id]
-            request_ids.append(request_id)
+            if self.requests.get(request_id) is request:
+                request_ids.append(request_id)
         for request in self.finish_requests(request_ids, RequestStatus.FINISHED_STOPPED):
             results[request.client_index].append(
                 EngineCoreOutput(

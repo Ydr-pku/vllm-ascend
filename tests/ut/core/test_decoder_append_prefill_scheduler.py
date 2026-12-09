@@ -436,14 +436,16 @@ def test_pending_rejection_waits_for_its_own_batch(runtime, scheduler):
     assert not scheduler.update_from_output(later, empty_model_output())
 
 
-def test_aborted_request_does_not_emit_rejection(runtime, scheduler):
+def test_aborted_request_does_not_reject_reused_id(runtime, scheduler):
     req = enqueue(runtime, scheduler)
     output = scheduler.schedule()
-    scheduler.finish_requests("miss", runtime.RequestStatus.FINISHED_ABORTED)
+    scheduler.finish_requests(req.request_id, runtime.RequestStatus.FINISHED_ABORTED)
+    replacement = enqueue(runtime, scheduler, req.request_id, marked=False)
     results = scheduler.update_from_output(output, empty_model_output())
     assert all(not result.outputs for result in results.values())
     assert req.status == runtime.RequestStatus.FINISHED_ABORTED
-    assert not scheduler.requests
+    assert scheduler.requests[req.request_id] is replacement
+    assert scheduler.schedule().num_scheduled_tokens == {req.request_id: 32}
 
 
 def test_deliverable_stale_output_defers_admission(runtime, scheduler):
@@ -660,6 +662,7 @@ def make_platform_config(
 ):
     config = SimpleNamespace(
         additional_config={},
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
         kv_transfer_config=None
         if role is None
         else SimpleNamespace(kv_role=role, kv_connector="TestConnector", has_connector=lambda _: False),
@@ -1039,6 +1042,14 @@ def test_append_prefill_config_rejects_non_decoder_nodes(platform_runtime, role,
     with pytest.raises(ValueError, match="Decoder append-prefill is only supported on PD-disaggregated D nodes"):
         platform_runtime._check_ascend_config(config, ascend_config)
     assert config.scheduler_config.scheduler_cls == selected
+
+
+@pytest.mark.parametrize("selected", [None, append_sched_mod.DecoderAppendPrefillScheduler], ids=["flag", "class"])
+def test_append_prefill_requires_prefix_caching(platform_runtime, selected):
+    config, ascend_config = make_platform_config(selected=selected, append_prefill=selected is None)
+    config.cache_config.enable_prefix_caching = False
+    with pytest.raises(ValueError, match="--enable-prefix-caching"):
+        platform_runtime._check_ascend_config(config, ascend_config)
 
 
 @pytest.mark.parametrize(
