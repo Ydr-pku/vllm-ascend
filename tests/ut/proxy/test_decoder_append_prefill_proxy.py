@@ -483,30 +483,39 @@ async def test_cold_and_warm_local_send_only_trusted_decoder_rank(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "prompt,expected_route,expected_ports",
+    "payload,expected_route",
     [
-        (["first prompt", "second prompt"], "pd", [8100, 8200]),
-        ([[7, 9], [11, 13]], "pd", [8100, 8200]),
-        ("single prompt", "decoder_local", [8200]),
-        ([7, 9, 11, 13], "decoder_local", [8200]),
+        ({"prompt": ["first prompt", "second prompt"]}, "pd"),
+        ({"prompt": [[7, 9], [11, 13]]}, "pd"),
+        ({"prompt": "single prompt", "n": 2, "stream": True}, "pd"),
+        ({"messages": [{"role": "user", "content": "hello"}], "n": 2, "stream": True}, "pd"),
+        ({"prompt": "single prompt"}, "decoder_local"),
+        ({"prompt": [7, 9, 11, 13]}, "decoder_local"),
     ],
 )
-async def test_warm_session_batches_bypass_local_admission(monkeypatch, prompt, expected_route, expected_ports):
+async def test_warm_session_routes_only_single_generation_to_decoder(monkeypatch, payload, expected_route):
     scheduler = make_dp4_scheduler()
-    bind_and_finish_first_turn(scheduler)
+    headers = {"X-Session-ID": "session-1"}
     runtime, seen = install_mock_backends(monkeypatch, scheduler)
     try:
-        response, result = await consume_proxy_response(
-            FakeRequest({"X-Session-ID": "session-1"}, {"prompt": prompt, "max_tokens": 4})
-        )
+        first, _ = await consume_proxy_response(FakeRequest(headers))
+        seen.clear()
+        api = "/chat/completions" if "messages" in payload else "/completions"
+        response = await proxy.handle_completions_impl(api, FakeRequest(headers, payload))
+        chunks = [chunk async for chunk in response.body_iterator]
+        result = json.loads(chunks[0][6:] if payload.get("stream") else chunks[0])
         assert response.status_code == 200
         assert response.headers["X-Proxy-Route"] == expected_route
         assert result["proxy_metrics"]["initial_route"] == expected_route
-        assert [port for port, _, _ in seen] == expected_ports
-        assert all(body["prompt"] == prompt for _, _, body in seen)
+        assert [port for port, _, _ in seen] == ([8100, 8200] if expected_route == "pd" else [8200])
+        assert all(seen[-1][2][field] == value for field, value in payload.items())
         assert bool(seen[-1][2].get("vllm_xargs", {}).get("require_decoder_cache_hit")) == (
             expected_route == "decoder_local"
         )
+        assert scheduler.session_affinities["session-1"].turn_count == (1 if expected_route == "pd" else 2)
+        followup, _ = await consume_proxy_response(FakeRequest(headers))
+        assert followup.headers["X-Proxy-Route"] == "decoder_local"
+        assert followup.headers["X-Decoder-DP-Rank"] == first.headers["X-Decoder-DP-Rank"]
     finally:
         await runtime.close()
 
@@ -526,16 +535,28 @@ async def test_all_cold_and_no_session_decode_legs_receive_round_robin_rank(monk
 
 
 @pytest.mark.asyncio
-async def test_same_session_is_busy_while_first_response_unconsumed(monkeypatch):
+@pytest.mark.parametrize(
+    "first_prompt,second_prompt,next_route",
+    [
+        ("one", "two", "decoder_local"),
+        ("one", ["two", "three"], "decoder_local"),
+        (["one", "two"], "three", "pd"),
+    ],
+)
+async def test_same_session_is_busy_while_first_response_unconsumed(
+    monkeypatch, first_prompt, second_prompt, next_route
+):
     scheduler = make_dp4_scheduler()
     runtime, _ = install_mock_backends(monkeypatch, scheduler)
     try:
-        request = FakeRequest({"X-Session-ID": "one-at-a-time"})
-        first = await proxy.handle_completions_impl("/completions", request)
-        second = await proxy.handle_completions_impl("/completions", request)
+        headers = {"X-Session-ID": "one-at-a-time"}
+        first = await proxy.handle_completions_impl("/completions", FakeRequest(headers, {"prompt": first_prompt}))
+        second = await proxy.handle_completions_impl("/completions", FakeRequest(headers, {"prompt": second_prompt}))
         assert second.status_code == 409
         assert json.loads(second.body)["error"]["code"] == "session_busy"
         _ = [chunk async for chunk in first.body_iterator]
+        followup, _ = await consume_proxy_response(FakeRequest(headers))
+        assert followup.headers["X-Proxy-Route"] == next_route
         assert scheduler.healthcheck()["in_flight_sessions"] == 0
     finally:
         await runtime.close()

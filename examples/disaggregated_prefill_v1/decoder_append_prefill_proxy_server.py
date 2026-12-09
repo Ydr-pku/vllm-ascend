@@ -12,7 +12,8 @@ Install httpx, fastapi, anyio and uvicorn, then run::
         --enable-decoder-append-prefill --decoder-data-parallel-size 2
 
 Send a stable X-Session-ID on each turn. The feature is disabled by default.
-When enabled, cold sessions use P/D and warm sessions use their pinned Decoder.
+When enabled, cold sessions use P/D and warm single-prompt, single-choice
+requests use their pinned Decoder. Batched prompts and multiple choices use P/D.
 Enable scheduler_config.decoder_append_prefill_enable in each Decoder's
 --additional-config and enable prefix caching. The platform selects the matching
 append-prefill admission Scheduler; see the Decoder Append-Prefill feature guide.
@@ -722,6 +723,7 @@ class RoutePlan:
     pinned_decoder_key: str | None = None
     pinned_decoder_dp_rank: int | None = None
     prefill_affinity_key: str | None = None
+    reservation_only_session_id: str | None = None
 
 
 class SessionBusyError(RuntimeError):
@@ -1262,18 +1264,26 @@ async def plan_request_route(request: Request, req_data: dict) -> RoutePlan:
     if not args.enable_decoder_append_prefill:
         return RoutePlan(RouteMode.PD, "feature_disabled", prefill_affinity_key=prefill_affinity_key)
 
-    # Admission fallback handles one prompt, not partial misses within a batch.
-    # A flat token-ID list is still a single prompt.
+    # One choice can miss after another has already streamed output.
+    # A flat list of token IDs is one prompt.
     prompt = req_data.get("prompt")
+    pd_reason = None
     if isinstance(prompt, list) and len(prompt) > 1 and isinstance(prompt[0], (str, list)):
-        return RoutePlan(RouteMode.PD, "batched_prompt", prefill_affinity_key=prefill_affinity_key)
+        pd_reason = "batched_prompt"
+    elif req_data.get("n") not in (None, 1, "1"):
+        pd_reason = "multiple_choices"
 
     if not session_id:
-        return RoutePlan(RouteMode.PD, "no_session_id", prefill_affinity_key=prefill_affinity_key)
+        return RoutePlan(RouteMode.PD, pd_reason or "no_session_id", prefill_affinity_key=prefill_affinity_key)
 
     reservation = await get_runtime().schedule("reserve_session", session_id, args.session_affinity_ttl)
     if reservation["status"] == "busy":
         raise SessionBusyError(f"Session {session_id} already has an in-flight request")
+
+    if pd_reason is not None:
+        return RoutePlan(
+            RouteMode.PD, pd_reason, prefill_affinity_key=prefill_affinity_key, reservation_only_session_id=session_id
+        )
 
     if reservation["status"] == "cold":
         return RoutePlan(
@@ -1625,8 +1635,11 @@ async def handle_completions_impl(api: str, request: Request):
 
         async def finish_session_once(success: bool) -> None:
             nonlocal session_finalized
-            if route.session_id is not None and not session_finalized:
-                await runtime.schedule("finish_session", route.session_id, success)
+            reserved_id = route.session_id or route.reservation_only_session_id
+            if reserved_id is not None and not session_finalized:
+                # A P/D-only batch releases the reservation without advancing the bound session.
+                advance_turn = success and route.session_id is not None
+                await runtime.schedule("finish_session", reserved_id, advance_turn)
                 session_finalized = True
 
         instance_info = await assign_request(api, req_data, request_length, route)
