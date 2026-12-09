@@ -39,6 +39,11 @@ else:
     _SchedulerBase = object
 
 
+# The standalone proxy consumes these stop reasons. Valid stop token IDs are nonnegative.
+DECODER_CACHE_MISS = -1
+DECODER_CACHE_LOST_AFTER_OUTPUT = -2
+
+
 class DecoderCacheAdmissionMixin(_SchedulerBase):
     """Shared local admission and batch-scoped terminal output handling."""
 
@@ -99,9 +104,7 @@ class DecoderCacheAdmissionMixin(_SchedulerBase):
                     request_id=request.request_id,
                     new_token_ids=[],
                     finish_reason=request.get_finished_reason(),
-                    stop_reason=(
-                        "decoder_cache_lost_after_output" if request.num_output_tokens else "decoder_cache_miss"
-                    ),
+                    stop_reason=(DECODER_CACHE_LOST_AFTER_OUTPUT if request.num_output_tokens else DECODER_CACHE_MISS),
                     events=request.take_events(),
                     trace_headers=request.trace_headers,
                 )

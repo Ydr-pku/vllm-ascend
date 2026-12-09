@@ -404,9 +404,7 @@ async def test_prefill_affinity_survives_local_miss_and_prefiller_removal(monkey
             return httpx.Response(
                 200,
                 json={
-                    "choices": [
-                        {"text": "" if miss else "done", "stop_reason": "decoder_cache_miss" if miss else None}
-                    ],
+                    "choices": [{"text": "" if miss else "done", "stop_reason": -1 if miss else None}],
                     "usage": {"completion_tokens": 0 if miss else 1},
                 },
             )
@@ -767,7 +765,7 @@ async def test_local_chat_admission_keeps_only_the_accepted_stream_metadata(monk
                         "index": 0,
                         "delta": {},
                         "finish_reason": "stop",
-                        "stop_reason": "decoder_cache_miss" if miss else None,
+                        "stop_reason": -1 if miss else None,
                     }
                 ],
             }
@@ -879,7 +877,7 @@ async def test_admission_miss_runs_d_p_d_with_original_request(monkeypatch, stre
                     ("delta" if stream else "message") if chat else "text": {"content": content} if chat else content,
                     "token_ids": [] if miss else [25],
                     "finish_reason": "stop",
-                    "stop_reason": "decoder_cache_miss" if miss else None,
+                    "stop_reason": -1 if miss else None,
                 }
             ],
             "usage": {"completion_tokens": 0 if miss else 1},
@@ -949,6 +947,26 @@ async def test_admission_miss_runs_d_p_d_with_original_request(monkeypatch, stre
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["decoder_cache_miss", "-1"])
+async def test_pd_preserves_user_stop_string(monkeypatch, stop):
+    runtime, _ = install_mock_backends(monkeypatch, make_scheduler())
+    choice = {"text": "done", "finish_reason": "stop", "stop_reason": stop}
+
+    async def decode(client, endpoint, req_data, **kwargs):
+        assert req_data["stop"] == [stop]
+        yield json.dumps({"choices": [choice]}).encode()
+
+    monkeypatch.setattr(proxy, "stream_service_response", decode)
+    try:
+        response, result = await consume_proxy_response(FakeRequest(payload={"prompt": "hello", "stop": [stop]}))
+        assert response.status_code == 200
+        assert result["proxy_metrics"]["final_route"] == "pd"
+        assert result["choices"] == [choice]
+    finally:
+        await runtime.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "stream,warm",
     [pytest.param(False, False, id="cold-json"), pytest.param(True, True, id="warm-sse")],
@@ -961,7 +979,7 @@ async def test_pd_cache_miss_never_repeats_admission_fallback(monkeypatch, strea
 
     def decoder(request):
         seen.append((request.url.port, dict(request.headers), json.loads(request.content)))
-        miss = {"choices": [{"text": "", "stop_reason": "decoder_cache_miss"}]}
+        miss = {"choices": [{"text": "", "stop_reason": -1}]}
         return httpx.Response(200, stream=Frames([miss])) if stream else httpx.Response(200, json=miss)
 
     for key, server in scheduler.decoders.items():
@@ -1004,7 +1022,7 @@ async def test_cache_loss_after_output_never_replays(monkeypatch, prior):
     async def decode_stream(*args, **kwargs):
         try:
             yield {"choices": [prior]}
-            yield {"choices": [{"text": "", "stop_reason": "decoder_cache_lost_after_output"}]}
+            yield {"choices": [{"text": "", "stop_reason": -2}]}
         finally:
             closed.append(True)
 
@@ -1038,7 +1056,7 @@ async def test_nonstream_decoder_cache_loss_is_not_replayed(monkeypatch):
 
     def backend(request):
         seen.append(request.url.port)
-        result = {"choices": [{"text": "", "stop_reason": "decoder_cache_lost_after_output"}]}
+        result = {"choices": [{"text": "", "stop_reason": -2}]}
         return httpx.Response(200, json=result)
 
     for role, instances in [
@@ -1098,9 +1116,7 @@ async def test_admission_fallback_failure_returns_error_and_releases_once(monkey
             )
         if failure == "decode_503" and len(seen) == 3:
             return httpx.Response(503, json={"error": "injected fallback D unavailable"})
-        miss = {
-            "choices": [{"text": "", "token_ids": [], "finish_reason": "stop", "stop_reason": "decoder_cache_miss"}]
-        }
+        miss = {"choices": [{"text": "", "token_ids": [], "finish_reason": "stop", "stop_reason": -1}]}
         return httpx.Response(200, stream=Frames([miss])) if stream else httpx.Response(200, json=miss)
 
     for role, instances in [
@@ -1170,7 +1186,7 @@ async def test_disconnect_waits_for_nonstream_fallback_cleanup(monkeypatch):
             return {"type": "http.disconnect"}
 
     async def decode(*args, **kwargs):
-        yield b'{"choices":[{"text":"","stop_reason":"decoder_cache_miss"}]}'
+        yield b'{"choices":[{"text":"","stop_reason":-1}]}'
 
     async def prefill(*args, **kwargs):
         try:
@@ -1463,13 +1479,13 @@ def test_sse_size_limit_applies_per_event_not_http_chunk():
 
 @pytest.mark.asyncio
 async def test_closing_framed_stream_closes_transport():
-    transport = Frames([{"choices": [{"stop_reason": "decoder_cache_miss"}]}])
+    transport = Frames([{"choices": [{"stop_reason": -1}]}])
     async with httpx.AsyncClient(
         transport=httpx.MockTransport(lambda _: httpx.Response(200, stream=transport))
     ) as client:
         stream = proxy.stream_service_response(client, "http://decoder/completions", {"stream": True}, "r1", 0)
         frame = await anext(stream)
-        assert frame["choices"][0]["stop_reason"] == "decoder_cache_miss"
+        assert frame["choices"][0]["stop_reason"] == -1
         await stream.aclose()
         assert transport.closed
 

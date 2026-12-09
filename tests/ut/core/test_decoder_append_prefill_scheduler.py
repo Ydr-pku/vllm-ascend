@@ -361,7 +361,7 @@ def test_miss_is_not_allocated_and_zero_token_batch_finishes(runtime, scheduler,
     scheduler.kv_cache_manager.allocate_slots.assert_not_called()
     results = scheduler.update_from_output(output, empty_model_output())
     terminal = results[2].outputs[0]
-    assert (terminal.request_id, terminal.new_token_ids, terminal.stop_reason) == ("miss", [], "decoder_cache_miss")
+    assert (terminal.request_id, terminal.new_token_ids, terminal.stop_reason) == ("miss", [], -1)
     assert terminal.trace_headers == req.trace_headers
     assert terminal.events == ["queued"]
     assert results[2].finished_requests == {"miss"}
@@ -420,7 +420,7 @@ def test_allocation_retry_rechecks_residency(runtime, scheduler):
     second = scheduler.schedule()
     assert scheduler.kv_cache_manager.allocate_slots.call_count == 1
     assert not scheduler.update_from_output(first, empty_model_output())
-    assert scheduler.update_from_output(second, empty_model_output())[2].outputs[0].stop_reason == "decoder_cache_miss"
+    assert scheduler.update_from_output(second, empty_model_output())[2].outputs[0].stop_reason == -1
 
 
 def test_pending_rejection_waits_for_its_own_batch(runtime, scheduler):
@@ -432,9 +432,7 @@ def test_pending_rejection_waits_for_its_own_batch(runtime, scheduler):
     assert "miss" in scheduler.requests
     assert later.num_scheduled_tokens == {}
     assert scheduler.kv_cache_manager.get_computed_blocks.call_count == 1
-    assert (
-        scheduler.update_from_output(rejected, empty_model_output())[2].outputs[0].stop_reason == "decoder_cache_miss"
-    )
+    assert scheduler.update_from_output(rejected, empty_model_output())[2].outputs[0].stop_reason == -1
     assert not scheduler.update_from_output(later, empty_model_output())
 
 
@@ -457,10 +455,7 @@ def test_deliverable_stale_output_defers_admission(runtime, scheduler):
     req.num_stale_output_tokens = 0
     req.num_output_tokens = 1
     output = scheduler.schedule()
-    assert (
-        scheduler.update_from_output(output, empty_model_output())[2].outputs[0].stop_reason
-        == "decoder_cache_lost_after_output"
-    )
+    assert scheduler.update_from_output(output, empty_model_output())[2].outputs[0].stop_reason == -2
 
 
 def test_cache_miss_is_deferred_while_kv_holding_request_is_admitted(runtime, scheduler):
@@ -508,7 +503,7 @@ def test_inflight_preempted_output_is_delivered_before_cache_loss(runtime, sched
     assert not scheduler.update_from_output(waiting, empty_model_output())
     rejected = scheduler.schedule()
     result = scheduler.update_from_output(rejected, empty_model_output())
-    assert result[2].outputs[0].stop_reason == "decoder_cache_lost_after_output"
+    assert result[2].outputs[0].stop_reason == -2
     assert result[2].outputs[0].new_token_ids == []
 
 
@@ -568,7 +563,7 @@ def test_recompute_does_not_treat_preemption_count_as_recovery_state(runtime, co
     batch = combined.schedule()
     combined.connector.get_num_new_matched_tokens.assert_not_called()
     result = combined.update_from_output(batch, empty_model_output())
-    assert result[2].outputs[0].stop_reason == "decoder_cache_lost_after_output"
+    assert result[2].outputs[0].stop_reason == -2
     assert result[2].outputs[0].new_token_ids == []
 
 
@@ -614,7 +609,7 @@ def test_failed_restore_terminates_without_scheduling_local_recompute(runtime, c
     batch = combined.schedule()
     assert not batch.num_scheduled_tokens
     result = combined.update_from_output(batch, empty_model_output())
-    assert result[2].outputs[0].stop_reason == ("decoder_cache_lost_after_output" if outputs else "decoder_cache_miss")
+    assert result[2].outputs[0].stop_reason == (-2 if outputs else -1)
     combined.kv_cache_manager.allocate_slots.assert_not_called()
     assert not combined.waiting and not combined.kv_holding_waiting and not combined.deferred_waiting
 

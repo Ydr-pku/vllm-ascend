@@ -19,10 +19,10 @@ append-prefill admission Scheduler; see the Decoder Append-Prefill feature guide
 
 Decoder-local routing requires Decoder prefix caching and backend support for
 vllm_xargs.require_decoder_cache_hit: reject a zero-hit request before prefill
-with stop_reason=decoder_cache_miss and no generated output. Streaming backends
+with integer stop_reason=-1 and no generated output. Streaming backends
 must preserve this zero-token terminal event. The proxy then retries through
 P/D with the original history and generation budget. Cache loss after output
-must report decoder_cache_lost_after_output; it must never replay the request.
+is reported with integer stop_reason=-2 and the proxy terminates without replay.
 Session affinity alone does not prove that a prefix remains resident.
 Decoder-local append-prefill is currently unsupported with DyntraLB, which
 requires Decoder instances to execute decode-only work.
@@ -69,6 +69,10 @@ from starlette.requests import ClientDisconnect
 logger = logging.getLogger(__name__)
 SSE_DONE = b"data: [DONE]\n\n"
 TAINT_PRIORITY = 1e15
+# Match the admission Scheduler's wire values in this standalone proxy.
+# User stop strings retain their JSON type and valid token IDs are nonnegative.
+DECODER_CACHE_MISS = -1
+DECODER_CACHE_LOST_AFTER_OUTPUT = -2
 
 try:
     import uvloop  # type: ignore[import-not-found]
@@ -1825,12 +1829,12 @@ async def handle_completions_impl(api: str, request: Request):
                                 "Decoder-local KV offload failed; Prefiller recomputation is unsupported",
                                 "decoder_offload_failed",
                             )
-                        if stop_reason == "decoder_cache_lost_after_output":
+                        if stop_reason == DECODER_CACHE_LOST_AFTER_OUTPUT:
                             raise BackendContractError(
                                 "Decoder lost KV after output; replay would duplicate tokens",
                                 "decoder_cache_lost_after_output",
                             )
-                        if stop_reason == "decoder_cache_miss":
+                        if stop_reason == DECODER_CACHE_MISS:
                             if instance_info.route_mode is not RouteMode.DECODER_LOCAL:
                                 raise BackendContractError(
                                     "Invalid Decoder cache-miss admission response",
