@@ -39,6 +39,9 @@ from vllm_ascend.distributed.kv_transfer.kv_pool.kv_offload.preempt_offload.mana
 
 
 class Output(SimpleNamespace):
+    encoder_cache_epoch = 0
+    encoder_cache_events = None
+
     def __init__(self, **kwargs):
         super().__init__(outputs=[], has_structured_output_requests=False, pending_structured_output_tokens=False)
         self.__dict__.update(kwargs)
@@ -153,6 +156,7 @@ def make_scheduler(runtime, class_name):
             long_prefill_token_threshold=0,
             long_prefill_token_threshold_adaptive=False,
             enable_chunked_prefill=True,
+            enable_prefill_hold=False,
             policy="fcfs",
             watermark=0.0,
             scheduler_reserve_full_isl=False,
@@ -192,6 +196,7 @@ def make_scheduler(runtime, class_name):
         profiler_config=SimpleNamespace(profiler=None),
         watermark_config=None,
         kv_events_config=None,
+        ec_events_config=None,
         lora_config=None,
         kv_transfer_config=None,
         ec_transfer_config=None,
@@ -287,6 +292,7 @@ def make_scheduler(runtime, class_name):
     manager.get_num_common_prefix_blocks.return_value = [0]
     manager.take_boundary_state_offloads.return_value = {}
     manager.take_kv_cache_block_copies.return_value = ([], [])
+    manager.take_mamba_prefill_checkpoints.return_value = ([], [])
     manager.take_events.return_value = None
     scheduler._make_cached_request_data = Mock(return_value=None)
     scheduler._get_new_block_ids_to_zero = Mock(return_value=None)
@@ -315,6 +321,7 @@ def enqueue(runtime, scheduler, request_id="miss", *, marked=True, hits=0, outpu
         _all_token_ids=[0] * 32,
         prefill_token_ids=[0] * 32,
         prefill_stats=None,
+        aux_objects=None,
         has_encoder_inputs=False,
         num_output_tokens=output_tokens,
         client_index=2,
