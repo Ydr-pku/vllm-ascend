@@ -97,6 +97,7 @@ from vllm_ascend.core.kv_cache_placement import (
     register_kvpp_draft_layers,
 )
 from vllm_ascend.cpu_binding import bind_cpus
+from vllm_ascend.device.device_config import is_950
 from vllm_ascend.device.hardware_profile import HardwareCapability, get_current_hardware_profile
 from vllm_ascend.device_allocator.camem import CaMemAllocator
 from vllm_ascend.device_allocator.sleep_mem_optimized import SleepWakeupManager
@@ -623,6 +624,18 @@ class NPUWorker(GPUWorker):
 
         torch.npu.set_device(device)
 
+        # TODO: remove once the Step-3.7-Flash performance regression caused by
+        # the torch/torch_npu upgrade is fixed upstream. It only reproduces on
+        # A5 (12% on 950PR, 20% on 950DT) because that recipe keeps the
+        # non-expert linears in fp32; A2/A3 keep their default dispatch.
+        # Never override an explicit user configuration: apply only when
+        # neither cube_math_type nor allow_hf32 has been set.
+        if is_950() and torch.npu.matmul.cube_math_type is None and not torch.npu.matmul.allow_hf32:
+            # KEEP_DTYPE selects the cube implementation for fp32/ND matmul
+            # while keeping fp32 inputs (no hf32 downcast).
+            torch.npu.matmul.cube_math_type = torch.npu.CubeMathType.KEEP_DTYPE
+            logger.info_once("A5: forcing fp32/ND matmul to the cube path (KEEP_DTYPE).")
+
         if self.parallel_config.enable_fault_tolerance:
             npu_op_timeout_seconds = get_ascend_config().npu_op_timeout_seconds
             torch.npu.current_stream()
@@ -1140,6 +1153,17 @@ class NPUWorker(GPUWorker):
         npugraph_memory_bytes = 0
         if not self.model_config.enforce_eager:
             npugraph_memory_bytes = self.model_runner.capture_model()
+
+        if not self.model_runner.is_pooling_model:
+            # Warm up sampler buffers at max batch after capture_model() empty_cache (vllm#62560).
+            max_num_reqs = min(
+                self.scheduler_config.max_num_seqs,
+                self.scheduler_config.max_num_batched_tokens,
+            )
+            _, sample_hidden_states = self.model_runner._dummy_run(num_tokens=max_num_reqs, skip_eplb=True)
+            if get_pp_group().is_last_rank:
+                self.model_runner._dummy_sampler_run(hidden_states=sample_hidden_states)
+            del sample_hidden_states
 
         # Suggest an optimal --kv-cache-memory value for future runs.
         # Only emitted when we ran full profiling (kv_cache_memory_bytes was not
