@@ -134,6 +134,7 @@ def make_scheduler(cls):
         ),
         cache_config=SimpleNamespace(
             num_gpu_blocks=128,
+            cache_dtype="auto",
             enable_prefix_caching=True,
             enable_mamba_shared_prefix_checkpoint=False,
             mamba_cache_mode="none",
