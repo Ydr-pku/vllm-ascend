@@ -16,7 +16,7 @@ import pytest
 import torch
 import vllm.v1.core.sched.scheduler as sched_base_mod
 import vllm.v1.kv_cache_interface as kv_cache_interface
-from vllm.config import AttentionConfig, CompilationConfig
+from vllm.config import AttentionConfig, CompilationConfig, ParallelConfig
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -152,15 +152,7 @@ def make_scheduler(cls):
             is_diffusion=False,
             return_sampling_mask=False,
         ),
-        parallel_config=SimpleNamespace(
-            enable_batch_sharded_sampling=False,
-            enable_fault_tolerance=False,
-            decode_context_parallel_size=1,
-            prefill_context_parallel_size=1,
-            pipeline_parallel_size=1,
-            data_parallel_size=1,
-            data_parallel_index=0,
-        ),
+        parallel_config=ParallelConfig(),
         observability_config=SimpleNamespace(
             per_request_spec_decode_metrics=None,
             kv_cache_metrics=False,
@@ -423,7 +415,7 @@ def recovery_connector(*, pending=False, available=True):
         get_num_new_matched_tokens=Mock(return_value=(None, False) if pending else (16, True)),
         requires_kv_delivery=False,
         request_finished=Mock(return_value=(False, None)),
-        take_events=Mock(return_value=None),
+        take_events=Mock(return_value=[]),
     )
 
 
