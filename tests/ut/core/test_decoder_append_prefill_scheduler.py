@@ -16,6 +16,7 @@ import pytest
 import torch
 import vllm.v1.core.sched.scheduler as sched_base_mod
 import vllm.v1.kv_cache_interface as kv_cache_interface
+from vllm.config import AttentionConfig, CompilationConfig
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -114,6 +115,8 @@ def make_scheduler(cls):
     # populating an object created with __new__.
     config = SimpleNamespace(
         additional_config={},
+        attention_config=AttentionConfig(),
+        compilation_config=CompilationConfig(),
         scheduler_config=SimpleNamespace(
             max_num_seqs=16,
             prefill_schedule_interval=1,
@@ -140,6 +143,7 @@ def make_scheduler(cls):
             mamba_cache_mode="none",
         ),
         model_config=SimpleNamespace(
+            enforce_eager=True,
             uses_mrope=False,
             is_encoder_decoder=False,
             supports_multimodal_inputs=False,
@@ -149,6 +153,8 @@ def make_scheduler(cls):
             return_sampling_mask=False,
         ),
         parallel_config=SimpleNamespace(
+            enable_batch_sharded_sampling=False,
+            enable_fault_tolerance=False,
             decode_context_parallel_size=1,
             prefill_context_parallel_size=1,
             pipeline_parallel_size=1,
