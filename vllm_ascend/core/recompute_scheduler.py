@@ -1152,6 +1152,11 @@ class RecomputeScheduler(Scheduler):
             meta = self._build_kv_connector_meta(self.connector, scheduler_output)
             scheduler_output.kv_connector_metadata = meta
 
+        if self.aux_output_connector is not None:
+            scheduler_output.aux_output_connector_metadata = self.aux_output_connector.build_connector_meta(
+                scheduler_output, self.requests
+            )
+
         if self.ec_connector is not None:
             if not vllm_version_is("0.34.0"):
                 # Commit only inputs that remain scheduled after same-step preemption.

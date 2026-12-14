@@ -17,6 +17,7 @@ import torch
 import vllm.v1.core.sched.scheduler as sched_base_mod
 import vllm.v1.kv_cache_interface as kv_cache_interface
 from vllm.config import AttentionConfig, CompilationConfig, ParallelConfig
+from vllm.distributed.aux_output_connector import connector as aux_connector
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
@@ -694,3 +695,29 @@ def test_recompute_rejects_local_hit_when_auxiliary_cache_is_empty(combined):
     manager.get_computed_blocks.assert_called_once_with(req, 0)
     assert not output.num_scheduled_tokens
     manager.allocate_slots.assert_not_called()
+
+
+def test_recompute_builds_auxiliary_metadata_for_local_hit(combined):
+    req = enqueue(combined, "hit", hits=16)
+    req.sampling_params.routed_experts_prompt_start = 0
+    req.block_hashes = [b"a", b"b", b"c", b"d"]
+    manager = combined.kv_cache_manager
+    manager.block_pool.hash_block_size = 8
+    manager.block_pool.get_cached_block.side_effect = [[object()], None]
+    manager.coordinator.full_attention_group_id = 0
+    manager.coordinator.single_type_managers = [SimpleNamespace(block_size=16, block_pool=manager.block_pool)]
+    if hasattr(aux_connector, "InlineAuxOutputSchedulerConnector"):
+        combined.aux_output_connector = aux_connector.InlineAuxOutputSchedulerConnector(manager, num_objects=4)
+    else:
+        manager.kv_cache_config.num_blocks = 2
+        combined.aux_output_connector = aux_connector.AuxOutputSchedulerConnector(manager)
+
+    # Schedule through token 24. Building metadata after advancing the request
+    # would also publish the fourth hash, for tokens this step hasn't computed.
+    combined.max_num_scheduled_tokens = 8
+    output = combined.schedule()
+    assert output.num_scheduled_tokens == {req.request_id: 8}
+    metadata = output.aux_output_connector_metadata
+    assert metadata is not None
+    assert metadata.requests == {req.request_id: 0}
+    assert list(metadata.block_hashes[req.request_id]) == req.block_hashes[:3]
