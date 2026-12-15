@@ -54,6 +54,7 @@ from vllm_ascend.utils import (
     check_kv_extra_config,
     enable_sfa_dcp_replicated_indexer,
     is_c8_mxfp_kv_quant,
+    is_decoder_append_prefill_scheduler,
     is_moe_model,
     model_supports_dcp,
     model_uses_kpool_indexer,
@@ -1469,7 +1470,7 @@ def _check_ascend_config(vllm_config: VllmConfig, ascend_config) -> None:
         additional_config = vllm_config.additional_config
     scheduler_extension_config = ascend_config.scheduler_config
     decoder_append_enabled = scheduler_extension_config.decoder_append_prefill_enable
-    decoder_append = decoder_append_enabled or _is_decoder_append_prefill_scheduler(
+    decoder_append = decoder_append_enabled or is_decoder_append_prefill_scheduler(
         vllm_config.scheduler_config.scheduler_cls
     )
     if decoder_append:
@@ -2536,24 +2537,13 @@ def _validate_decoder_append_prefill_policies(vllm_config, config) -> None:
     if not vllm_config.cache_config.enable_prefix_caching:
         raise ValueError("Decoder append-prefill requires --enable-prefix-caching on the Decoder.")
     selected = vllm_config.scheduler_config.scheduler_cls
-    if not _is_decoder_append_prefill_scheduler(selected):
+    if not is_decoder_append_prefill_scheduler(selected):
         return
     name = selected.__name__ if isinstance(selected, type) else selected.rsplit(".", 1)[-1]
     if "Recompute" in name and not config.recompute_scheduler_enable:
         raise ValueError("The combined scheduler requires recompute_scheduler_enable.")
     if bool(vllm_config.scheduler_config.async_scheduling) != name.startswith("Async"):
         raise ValueError("Select the decoder cache admission class matching async_scheduling.")
-
-
-def _is_decoder_append_prefill_scheduler(scheduler_cls) -> bool:
-    if isinstance(scheduler_cls, type):
-        scheduler_cls = f"{scheduler_cls.__module__}.{scheduler_cls.__name__}"
-    return scheduler_cls in {
-        "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillScheduler",
-        "vllm_ascend.core.decoder_append_prefill_scheduler.AsyncDecoderAppendPrefillScheduler",
-        "vllm_ascend.core.decoder_append_prefill_scheduler.DecoderAppendPrefillRecomputeScheduler",
-        "vllm_ascend.core.decoder_append_prefill_scheduler.AsyncDecoderAppendPrefillRecomputeScheduler",
-    }
 
 
 def _get_recompute_scheduler_cls(
