@@ -203,6 +203,7 @@ def make_scheduler(cls):
     manager.get_block_ids_for_computed_tokens.return_value = ([],)
     manager.empty_kv_cache_blocks = empty_blocks
     manager.get_computed_blocks.return_value = (empty_blocks, 0, 0)
+    manager.defers_hit.return_value = False
     manager.allocate_slots.return_value = empty_blocks
     manager.coordinator.get_num_blocks_to_allocate.return_value = 0
     manager.get_num_common_prefix_blocks.return_value = [0]
