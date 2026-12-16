@@ -68,8 +68,13 @@ class DecoderCacheAdmissionMixin(_SchedulerBase):
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         if not self._requires_decoder_cache_hit(request):
             return super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
-        if max_cache_hit_length is None and self.aux_output_connector is not None:
-            max_cache_hit_length = self.aux_output_connector.max_cache_hit(request)
+        # Match the upstream waiting loop before admitting a cached prefix.
+        # Recompute may already supply an alignment limit without the aux bound.
+        limit = self.aux_output_connector.max_cache_hit(request) if self.aux_output_connector is not None else None
+        if getattr(self, "prefill_chunk_alignment", 1) > 1:
+            limit = max(0, request.get_max_cache_hit_length(limit) - 1)
+        if limit is not None:
+            max_cache_hit_length = limit if max_cache_hit_length is None else min(limit, max_cache_hit_length)
         # Divergent hybrid hits are only valid with connector assistance. Use
         # the common resumable boundary for a strictly local request instead.
         blocks, num_local, shared_boundary = self.kv_cache_manager.get_computed_blocks(request, max_cache_hit_length)

@@ -682,20 +682,32 @@ def test_append_prefill_rejects_prefiller(platform_runtime):
         platform_runtime._check_ascend_config(config, ascend_config)
 
 
-def test_recompute_rejects_local_hit_when_auxiliary_cache_is_empty(combined):
-    req = enqueue(combined, hits=16)
-    manager = combined.kv_cache_manager
-    combined.aux_output_connector = Mock(max_cache_hit=Mock(return_value=0))
+@pytest.mark.parametrize(
+    "alignment, prompt_len, aux_limit, expected_bound",
+    [(1, 32, 0, 0), (16, 17, None, 15), (16, 32, 0, 0), (16, 32, 16, 15)],
+)
+def test_local_admission_obeys_prefix_limits(scheduler, alignment, prompt_len, aux_limit, expected_bound):
+    if alignment > 1:
+        if not hasattr(scheduler, "prefill_chunk_alignment"):
+            pytest.skip("This vLLM version does not align prefill chunks")
+        scheduler.prefill_chunk_alignment = alignment
+    req = enqueue(scheduler, hits=16)
+    req.num_tokens = req.num_prompt_tokens = prompt_len
+    manager = scheduler.kv_cache_manager
+    if aux_limit is not None:
+        scheduler.aux_output_connector = Mock(max_cache_hit=Mock(return_value=aux_limit))
 
     def computed_blocks(request, bound=None):
-        usable_tokens = 16 if bound is None else min(16, bound)
+        # One cached block is usable only when the whole block fits.
+        usable_tokens = 16 if bound is None or bound >= 16 else 0
         return manager.empty_kv_cache_blocks, usable_tokens, 0
 
     manager.get_computed_blocks.side_effect = computed_blocks
-    output = combined.schedule()
-    manager.get_computed_blocks.assert_called_once_with(req, 0)
+    output = scheduler.schedule()
+    manager.get_computed_blocks.assert_called_once_with(req, expected_bound)
     assert not output.num_scheduled_tokens
     manager.allocate_slots.assert_not_called()
+    assert scheduler.update_from_output(output, empty_model_output())[2].outputs[0].stop_reason == -1
 
 
 def test_recompute_builds_auxiliary_metadata_for_local_hit(combined):
@@ -707,11 +719,10 @@ def test_recompute_builds_auxiliary_metadata_for_local_hit(combined):
     manager.block_pool.get_cached_block.side_effect = [[object()], None]
     manager.coordinator.full_attention_group_id = 0
     manager.coordinator.single_type_managers = [SimpleNamespace(block_size=16, block_pool=manager.block_pool)]
-    if hasattr(aux_connector, "InlineAuxOutputSchedulerConnector"):
-        combined.aux_output_connector = aux_connector.InlineAuxOutputSchedulerConnector(manager, num_objects=4)
-    else:
-        manager.kv_cache_config.num_blocks = 2
-        combined.aux_output_connector = aux_connector.AuxOutputSchedulerConnector(manager)
+    connector_cls = getattr(
+        aux_connector, "InlineAuxOutputSchedulerConnector", aux_connector.AuxOutputSchedulerConnector
+    )
+    combined.aux_output_connector = connector_cls(manager, num_objects=4)
 
     # Schedule through token 24. Building metadata after advancing the request
     # would also publish the fourth hash, for tokens this step hasn't computed.
